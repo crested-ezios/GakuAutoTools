@@ -963,7 +963,10 @@ int main()
     auto statusAfter = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
     assert(statusAfter.statusCode == 200);
     assert(statusAfter.body.find("\"hookInstalled\":true") != std::string::npos);
-    std::printf("[PASS] Frame provider delegation & lazy PresentCapture fallback\n");
+    assert(statusAfter.body.find("\"agent\":") != std::string::npos);
+    assert(statusAfter.body.find("\"totalRequests\":") != std::string::npos);
+    assert(desc.onDesktopUi != nullptr);
+    std::printf("[PASS] Frame provider delegation, Agent telemetry, DesktopUi callback & lazy PresentCapture fallback\n");
 
     // 8. Unregister owner removes dynamic plugin tools
     assert(g_mock.registry.unregisterOwner(g_mock.registry.context, "gakumotion") == GAKU_OK);

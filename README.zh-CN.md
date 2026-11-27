@@ -1,16 +1,18 @@
 <p align="center">
-  <img src="assets/logo.svg" width="104" alt="GakuAutoTools 标志">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/GakuAutoTools-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/GakuAutoTools-logo-light.svg">
+    <img src="assets/GakuAutoTools-logo-light.svg" width="460" alt="GakuAutoTools — MCP automation for Gakumas">
+  </picture>
 </p>
-
-<h1 align="center">GakuAutoTools</h1>
 
 <p align="center"><b>AI 智能体在后台操作《学园偶像大师》，你的鼠标与前台始终归你。</b></p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb" alt="MIT 许可证"></a>
-  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-2563eb" alt="Windows 10 和 11">
-  <img src="https://img.shields.io/badge/MCP-server-2563eb" alt="MCP 服务器">
-  <img src="https://img.shields.io/badge/Python-3.10%2B%20stdlib-2563eb" alt="Python 3.10+ 纯标准库">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-513BDF" alt="MIT 许可证"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-513BDF" alt="Windows 10 和 11">
+  <img src="https://img.shields.io/badge/MCP-server-513BDF" alt="MCP 服务器">
+  <img src="https://img.shields.io/badge/Python-3.10%2B%20stdlib-513BDF" alt="Python 3.10+ 纯标准库">
 </p>
 
 <p align="center"><a href="README.md">English</a> | <b>简体中文</b></p>
@@ -20,10 +22,10 @@ GakuAutoTools 让 Antigravity、Claude、Codex、Cursor 或任何 MCP 客户端�
 ## 为什么用 GakuAutoTools
 
 - **不抢鼠标也不抢前台窗口**：`VirtualInput` 通过 `gakuloader.hooks` 将 `GetCursorPos` / `GetKeyState` / `GetAsyncKeyState` 隔离伪装在 Unity 窗口线程上，后台直接投递输入。
-- **读真实 Unity UI 树，省 Token 且免重编译冲突**：`Il2CppUiProbe` 在主线程按需遍历激活的 `Canvas`，输出去重紧凑文本、节点路径与矩形坐标，避免全屏盲猜。
+- **读真实 Unity UI 树，省 Token 且免 Hook 冲突**：`Il2CppUiProbe` 在主线程按需遍历激活的 `Canvas`，输出去重紧凑文本、节点路径与矩形坐标，避免全屏盲猜。
 - **后台抓帧零 Base64 膨胀**：`/frame.raw` 输出原生二进制 BGR24 帧（已加载 `ScreenshotManager` 时复用其 Provider，未加载时懒挂载 D3D12 `Present`）；MCP 截图只返回落盘路径或纯数值差值。
-- **插件解耦与动态发现**：`GakuAutoTools.dll` 自身零业务头文件依赖，通过 `gakuautotools.registry/v1` 服务让 `GakuMotion`、`ScreenshotManager`、`VideoExporter` 惰性注册 JSON 工具，MCP 自动映射并在列表变化时推送 `notifications/tools/list_changed`。
-- **真·零第三方依赖 Python 工具链**：`client.py`、`gaku_mcp_server.py`、`doctor.py`、`repro_bundle.py`、`action_trace.py`、`flow_runner.py` 与 `flow_export.py` 均纯 Python 3.10+ 标准库实现（`numpy`、`Pillow`、`cv2` 仅作可选加速）。
+- **内置 F1 监控看板**：插件接入 `GakuLoader` F1 面板（Dear ImGui），内置绘制矢量 Icon 与版本号，实时展示 HTTP Server 监听状态、各子系统就绪度、Agent 活动状态与最近请求记录，并支持一键开关 `Input Guard`。
+- **插件解耦与真·零依赖 Python**：`GakuAutoTools.dll` 自身零业务头文件依赖，Python 端（`client.py`、`gaku_mcp_server.py`、`doctor.py`、`repro_bundle.py`、`flow_runner.py` 等）纯 Python 3.10+ 标准库即可运行。
 
 ## 快速开始
 

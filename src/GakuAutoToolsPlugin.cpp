@@ -17,6 +17,8 @@
 #include "../include/GakuLifecycle.h"
 #include "../include/GakuAutoToolsRegistry.h"
 #include "Config.hpp"
+#include "AgentTelemetry.hpp"
+#include "DesktopUiPanel.hpp"
 #include "HttpServer.hpp"
 #include "Il2CppUiProbe.hpp"
 #include "JsonWriter.hpp"
@@ -50,9 +52,13 @@ namespace
         GakuHookService hooks{};
         GakuPathsV1 paths{};
         GakuLifecycleServiceV1 lifecycle{};
+        GakuDesktopUiService desktopUi{};
+        GakuAppearanceService appearance{};
         bool hasHooks{false};
         bool hasPaths{false};
         bool hasLifecycle{false};
+        bool hasDesktopUi{false};
+        bool hasAppearance{false};
 
         AutoToolsConfig config{};
         VirtualInput virtualInput;
@@ -60,6 +66,7 @@ namespace
         ToolRegistry toolRegistry;
         PresentCapture presentCapture;
         HttpServer httpServer;
+        AgentTelemetry telemetry;
 
         std::atomic<bool> shuttingDown{false};
         std::atomic<bool> runtimeNotified{false};
@@ -145,6 +152,24 @@ namespace
             j.Key("presentCapture");
             j.BeginObject();
             j.KvBool("hookInstalled", state.presentCapture.IsHookInstalled());
+            j.EndObject();
+        }
+        {
+            const AgentTelemetrySnapshot snap = state.telemetry.Snapshot();
+            j.Key("agent");
+            j.BeginObject();
+            j.KvUInt("inFlight", snap.inFlight);
+            j.KvUInt("totalRequests", snap.totalRequests);
+            j.KvUInt("failedRequests", snap.failedRequests);
+            if (snap.hasLastRequest)
+            {
+                j.KvString("lastMethod", snap.lastRequest.method);
+                j.KvString("lastPath", snap.lastRequest.path);
+                if (!snap.lastRequest.toolName.empty())
+                    j.KvString("lastTool", snap.lastRequest.toolName);
+                j.KvInt("lastStatus", snap.lastRequest.httpStatus);
+                j.KvUInt("lastElapsedMs", snap.lastRequest.elapsedMs);
+            }
             j.EndObject();
         }
         {
@@ -471,7 +496,7 @@ namespace
         }
     }
 
-    HttpResponse HandleHttp(PluginState& state, const HttpRequest& req)
+    HttpResponse HandleHttpCore(PluginState& state, const HttpRequest& req, std::string& outToolName)
     {
         if (req.method == "GET" && req.path == "/health")
         {
@@ -514,6 +539,7 @@ namespace
             const auto* nameVal = body.Find("name");
             if (!nameVal || !nameVal->IsString() || nameVal->stringValue.empty())
                 return HttpResponse::Json(400, MakeErr("Field 'name' (non-empty string) is required"));
+            outToolName = nameVal->stringValue;
 
             std::string argsJson = "{}";
             if (const auto* argsVal = body.Find("arguments"); argsVal && !argsVal->IsNull())
@@ -657,6 +683,29 @@ namespace
         return HttpResponse::Json(404, MakeErr("Unknown endpoint: " + req.method + " " + req.path));
     }
 
+    HttpResponse HandleHttp(PluginState& state, const HttpRequest& req)
+    {
+        state.telemetry.BeginRequest();
+        const uint64_t t0 = GetTickCount64();
+        std::string toolName;
+        HttpResponse resp = HttpResponse::Json(500, MakeErr("Internal error"));
+        try
+        {
+            resp = HandleHttpCore(state, req, toolName);
+        }
+        catch (...)
+        {
+            const uint64_t t1 = GetTickCount64();
+            state.telemetry.EndRequest(req.method, req.path, toolName, 500,
+                                       static_cast<uint32_t>(t1 >= t0 ? (t1 - t0) : 0));
+            throw;
+        }
+        const uint64_t t1 = GetTickCount64();
+        state.telemetry.EndRequest(req.method, req.path, toolName, resp.statusCode,
+                                   static_cast<uint32_t>(t1 >= t0 ? (t1 - t0) : 0));
+        return resp;
+    }
+
     GakuStatus Activate(const GakuHostApi* host, void** pluginState)
     {
         if (!host || !pluginState) return GAKU_E_INVALID_ARGUMENT;
@@ -696,6 +745,24 @@ namespace
         if (host->queryService(host->hostContext, GAKU_SERVICE_LIFECYCLE,
                 GAKU_LIFECYCLE_VERSION, sizeof(state->lifecycle), &state->lifecycle) == GAKU_OK)
             state->hasLifecycle = true;
+
+        if (host->queryService(host->hostContext, GAKU_SERVICE_DESKTOP_UI,
+                GAKU_SERVICE_VERSION, sizeof(state->desktopUi), &state->desktopUi) == GAKU_OK &&
+            state->desktopUi.abiVersion == GAKU_SERVICE_VERSION &&
+            state->desktopUi.structSize >= sizeof(state->desktopUi) &&
+            state->desktopUi.bind != nullptr)
+        {
+            state->hasDesktopUi = true;
+        }
+
+        if (host->queryService(host->hostContext, GAKU_SERVICE_APPEARANCE,
+                GAKU_SERVICE_VERSION, sizeof(state->appearance), &state->appearance) == GAKU_OK &&
+            state->appearance.abiVersion == GAKU_SERVICE_VERSION &&
+            state->appearance.structSize >= sizeof(state->appearance) &&
+            state->appearance.getAppearance != nullptr)
+        {
+            state->hasAppearance = true;
+        }
 
         std::filesystem::path configRoot;
         if (state->hasPaths)
@@ -798,6 +865,42 @@ namespace
         state->actorTicks.fetch_add(1, std::memory_order_relaxed);
     }
 
+    void DesktopUi(void* pluginState)
+    {
+        auto* state = static_cast<PluginState*>(pluginState);
+        if (!state || state->shuttingDown.load(std::memory_order_acquire) || !state->hasDesktopUi)
+            return;
+
+        DesktopUiPanelModel model{};
+        model.version = "0.2.0";
+        model.port = state->httpServer.BoundPort();
+        model.httpOnline = (model.port != 0);
+        model.tokenAuthEnabled = !state->config.token.empty();
+        model.runtimeReady = state->uiProbe.IsReady();
+        model.windowFound = state->virtualInput.GetClientSize(model.clientWidth, model.clientHeight);
+        model.virtualInputHooks = state->virtualInput.HooksInstalled();
+        model.inputGuard = state->virtualInput.IsInputGuardEnabled();
+        model.frameProviderOwner = state->toolRegistry.FrameProviderOwner();
+        model.frameProviderRegistered = !model.frameProviderOwner.empty();
+        model.presentHookInstalled = state->presentCapture.IsHookInstalled();
+        model.registeredTools = static_cast<uint32_t>(state->toolRegistry.ToolCount());
+        model.telemetry = state->telemetry.Snapshot();
+
+        bool toggleGuard = false;
+        bool clearTelemetry = false;
+        RenderDesktopUiPanel(
+            state->desktopUi,
+            state->hasAppearance ? &state->appearance : nullptr,
+            model,
+            toggleGuard,
+            clearTelemetry);
+
+        if (toggleGuard)
+            state->virtualInput.SetInputGuard(!model.inputGuard);
+        if (clearTelemetry)
+            state->telemetry.ClearRecent();
+    }
+
     void Shutdown(void* pluginState)
     {
         auto* state = static_cast<PluginState*>(pluginState);
@@ -831,6 +934,7 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_Query(
     descriptor.onRuntimeReady = OnRuntimeReady;
     descriptor.onTick = OnTick;
     descriptor.onActorTick = OnActorTick;
+    descriptor.onDesktopUi = DesktopUi;
     descriptor.shutdown = Shutdown;
     *output = descriptor;
     return GAKU_OK;

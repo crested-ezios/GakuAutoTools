@@ -1,16 +1,18 @@
 <p align="center">
-  <img src="assets/logo.svg" width="104" alt="GakuAutoTools logo">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/GakuAutoTools-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/GakuAutoTools-logo-light.svg">
+    <img src="assets/GakuAutoTools-logo-light.svg" width="460" alt="GakuAutoTools — MCP automation for Gakumas">
+  </picture>
 </p>
-
-<h1 align="center">GakuAutoTools</h1>
 
 <p align="center"><b>AI agents automate Gakuen Idolmaster behind your windows. Your mouse and focus stay yours.</b></p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-2563eb" alt="Windows 10 and 11">
-  <img src="https://img.shields.io/badge/MCP-server-2563eb" alt="MCP server">
-  <img src="https://img.shields.io/badge/Python-3.10%2B%20stdlib-2563eb" alt="Python 3.10+ stdlib">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-513BDF" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-513BDF" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/MCP-server-513BDF" alt="MCP server">
+  <img src="https://img.shields.io/badge/Python-3.10%2B%20stdlib-513BDF" alt="Python 3.10+ stdlib">
 </p>
 
 <p align="center"><b>English</b> | <a href="README.zh-CN.md">简体中文</a></p>
@@ -22,8 +24,8 @@ GakuAutoTools lets Antigravity, Claude, Codex, Cursor, or any MCP client inspect
 - **Your cursor and foreground window stay untouched**: `VirtualInput` isolates `GetCursorPos` / `GetKeyState` / `GetAsyncKeyState` spoofing to the Unity window thread and posts client messages directly.
 - **Reads real Unity UI trees, not blind full-screen images**: `Il2CppUiProbe` traverses active `Canvas` hierarchies on demand (`TMP_Text` / `Text` / `Selectable`) and defaults to compact deduped output, avoiding `GakuLocalify` text setter hook conflicts.
 - **Captures background frames without base64 bloat**: `/frame.raw` serves raw binary BGR24 frames (delegating to `ScreenshotManager` when loaded, or lazy-hooking D3D12 `Present` otherwise); MCP capture tools return file paths or numeric pixel diffs only.
-- **Decoupled registry architecture**: `GakuAutoTools.dll` has zero compile-time dependency on `GakuMotion`, `ScreenshotManager`, or `VideoExporter`. Plugins register JSON tools at runtime via `gakuautotools.registry/v1`, and the MCP server discovers them dynamically.
-- **True zero-dependency Python**: `client.py`, `gaku_mcp_server.py`, `doctor.py`, `repro_bundle.py`, `action_trace.py`, `flow_runner.py`, and `flow_export.py` run purely on Python 3.10+ stdlib (`numpy`, `Pillow`, and `cv2` are optional accelerators).
+- **Built-in F1 Desktop UI status panel**: Inside `GakuLoader`'s F1 panel, GakuAutoTools renders a lightweight Dear ImGui dashboard showing the vector icon, version, HTTP server status, subsystem readiness, live agent activity/recent requests, and an `Input Guard` toggle.
+- **Decoupled registry & zero-dep Python**: `GakuAutoTools.dll` has zero compile-time dependency on `GakuMotion`, `ScreenshotManager`, or `VideoExporter`. Python tools (`client.py`, `gaku_mcp_server.py`, `doctor.py`, `repro_bundle.py`, `flow_runner.py`) run purely on Python 3.10+ stdlib.
 
 ## Quick start
 

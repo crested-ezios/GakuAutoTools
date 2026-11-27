@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="GakuAutoTools icon" color="#FFFFFF" fill="currentColor">
+<title>GakuAutoTools icon</title>
+<path d="M12 12H116V116H12Z" fill="none" stroke="currentColor" stroke-width="8"/>
+<path d="M66 34H48L32 50V78L48 94H80L96 78V64H65" fill="none" stroke="currentColor" stroke-width="8" stroke-linejoin="miter" stroke-linecap="butt"/>
+<circle cx="65" cy="64" r="7" fill="currentColor"/>
+<path d="M91 23Q94 37 107 40Q94 43 91 57Q88 43 75 40Q88 37 91 23Z" fill="currentColor"/>
+</svg>

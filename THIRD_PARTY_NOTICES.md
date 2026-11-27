@@ -2,6 +2,7 @@
 
 This repository includes or interacts with the following third-party software and interfaces:
 
+- **Dear ImGui v1.89.4** (MIT License) — Vendored core UI headers/sources under `deps/imgui/` (`LICENSE.txt` preserved alongside sources) for rendering the in-game F1 Desktop UI status panel bound via `GakuLoader`'s `gakuloader.desktop-ui` host context.
 - **GakuLoader Plugin SDK** (MIT License) — `include/GakuPlugin.h`, `include/GakuPluginMetadata.h`, `include/GakuPaths.h`, `include/GakuPaths.hpp`, `include/GakuLifecycle.h`
 - **GakuMotion Interop Contract** (MIT License) — `include/GakuMotionClock.h`, `include/GakuMotionControl.h`, `include/GakuMotionActor.h`, `include/GakuMotionSceneNodes.h`, `include/GakuPhysicsDiagnostics.h`, `include/GakuFaceDiagnostics.h`, `src/GkJsonLite.hpp`
 - **ScreenshotManager Interop Contract** (MIT License) — `include/GakuScreenshot.h`
