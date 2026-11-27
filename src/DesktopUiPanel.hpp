@@ -20,9 +20,11 @@
 
 namespace GakuAutoTools
 {
+    inline constexpr const char* kPluginVersion = "0.1.0";
+
     struct DesktopUiPanelModel
     {
-        const char* version{"0.2.0"};
+        const char* version{kPluginVersion};
         bool httpOnline{false};
         uint16_t port{17170};
         bool tokenAuthEnabled{false};
@@ -198,7 +200,7 @@ namespace GakuAutoTools
         ImGui::BeginGroup();
         ImGui::TextUnformatted("GakuAutoTools");
         ImGui::SameLine();
-        ImGui::TextColored(brandAccent, "v%s", model.version ? model.version : "0.2.0");
+        ImGui::TextColored(brandAccent, "v%s", model.version ? model.version : kPluginVersion);
         ImGui::SameLine();
         ImGui::TextColored(mutedText, "· GakuLoader ABI v%u", GAKU_ABI_VERSION);
         ImGui::TextColored(mutedText, "In-process virtual input, UI probe & HTTP/MCP bridge");

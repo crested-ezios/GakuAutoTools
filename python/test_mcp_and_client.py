@@ -208,7 +208,7 @@ def _make_handler(state: _MockState):
                     {
                         "ok": True,
                         "plugin": "gaku.autotools",
-                        "version": "0.2.0",
+                        "version": "0.1.0",
                         "runtimeReady": True,
                         "windowFound": True,
                         "clientWidth": 540,
@@ -494,6 +494,7 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
         )
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "gaku-autotools")
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.1.0")
         self.assertEqual(init_resp["result"]["capabilities"], {"tools": {"listChanged": True}})
 
         tools_resp = handle_rpc(self.client, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})

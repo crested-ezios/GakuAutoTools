@@ -129,7 +129,7 @@ namespace
         j.BeginObject();
         j.KvBool("ok", true);
         j.KvString("plugin", "gaku.autotools");
-        j.KvString("version", "0.2.0");
+        j.KvString("version", kPluginVersion);
         j.KvUInt("port", state.httpServer.BoundPort());
         j.KvBool("windowFound", hasWin);
         j.KvInt("clientWidth", cw);
@@ -506,7 +506,7 @@ namespace
             j.BeginObject();
             j.KvBool("ok", !state.shuttingDown.load(std::memory_order_acquire));
             j.KvString("plugin", "gaku.autotools");
-            j.KvString("version", "0.2.0");
+            j.KvString("version", kPluginVersion);
             j.KvUInt("port", state.httpServer.BoundPort());
             j.KvBool("windowFound", hasWin);
             j.KvInt("clientWidth", cw);
@@ -872,7 +872,7 @@ namespace
             return;
 
         DesktopUiPanelModel model{};
-        model.version = "0.2.0";
+        model.version = kPluginVersion;
         model.port = state->httpServer.BoundPort();
         model.httpOnline = (model.port != 0);
         model.tokenAuthEnabled = !state->config.token.empty();
@@ -929,7 +929,7 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_Query(
     descriptor.structSize = sizeof(GakuPluginDescriptor);
     descriptor.id = "gaku.autotools";
     descriptor.name = "GakuAutoTools";
-    descriptor.version = "0.2.0";
+    descriptor.version = GakuAutoTools::kPluginVersion;
     descriptor.activate = Activate;
     descriptor.onRuntimeReady = OnRuntimeReady;
     descriptor.onTick = OnTick;
@@ -947,6 +947,7 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_QueryMetadata(
     if (!output) return GAKU_E_INVALID_ARGUMENT;
     if (outputSize < sizeof(GakuPluginMetadataV1)) return GAKU_E_SIZE;
 
+    static const char* const kMaintainers[] = {"crested-ezios"};
     static const GakuPluginLocalizedTextV1 kLocalizedSummaries[] = {
         {"en", "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader."},
         {"zh-Hans", "适用于 GakuLoader 的只读 UI 探测、虚拟输入与 HTTP/MCP 自动化桥接插件。"},
@@ -958,18 +959,18 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_QueryMetadata(
         GAKU_METADATA_ABI_VERSION,
         sizeof(GakuPluginMetadataV1),
         "GakuAutoTools Contributors",
+        static_cast<uint32_t>(std::size(kMaintainers)),
         0u,
-        0u,
-        nullptr,
+        kMaintainers,
         "",
         "stable",
         "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader.",
         static_cast<uint32_t>(std::size(kLocalizedSummaries)),
         0u,
         kLocalizedSummaries,
-        nullptr,
-        nullptr,
-        nullptr,
+        "https://github.com/crested-ezios/GakuAutoTools",
+        "https://github.com/crested-ezios/GakuAutoTools/releases",
+        "https://github.com/crested-ezios/GakuAutoTools/issues",
         "MIT",
         "1.1.0",
         0u,

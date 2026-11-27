@@ -664,6 +664,7 @@ int main()
     assert(queryFn(GAKU_ABI_VERSION, 8u, &desc) == GAKU_E_SIZE);
     assert(queryFn(GAKU_ABI_VERSION, sizeof(desc), &desc) == GAKU_OK);
     assert(std::strcmp(desc.id, "gaku.autotools") == 0);
+    assert(desc.version && std::strcmp(desc.version, "0.1.0") == 0);
     assert(desc.activate != nullptr && desc.onTick != nullptr && desc.shutdown != nullptr);
     std::printf("[PASS] GakuPlugin_Query ABI v1 validation\n");
 
@@ -679,6 +680,10 @@ int main()
     assert(meta.abiVersion == GAKU_METADATA_ABI_VERSION);
     assert(meta.structSize == sizeof(GakuPluginMetadataV1));
     assert(meta.originalAuthor && std::strcmp(meta.originalAuthor, "GakuAutoTools Contributors") == 0);
+    assert(meta.maintainerCount == 1 && meta.maintainers && std::strcmp(meta.maintainers[0], "crested-ezios") == 0);
+    assert(meta.repositoryUrl && std::strcmp(meta.repositoryUrl, "https://github.com/crested-ezios/GakuAutoTools") == 0);
+    assert(meta.releaseUrl && std::strcmp(meta.releaseUrl, "https://github.com/crested-ezios/GakuAutoTools/releases") == 0);
+    assert(meta.issuesUrl && std::strcmp(meta.issuesUrl, "https://github.com/crested-ezios/GakuAutoTools/issues") == 0);
     assert(meta.localizedSummaryCount == 4 && meta.localizedSummaries != nullptr);
     assert(meta.dependencyCount == 0 && meta.dependencies == nullptr);
     std::printf("[PASS] GakuPlugin_QueryMetadata ABI v1 (decoupled, 0 dependencies)\n");
