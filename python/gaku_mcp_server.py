@@ -23,6 +23,8 @@ from client import (  # noqa: E402
     read_log_tail,
 )
 from doctor import run_doctor  # noqa: E402
+from flow_export import export_trace_bundle  # noqa: E402
+from flow_runner import discover_flows, run_flow  # noqa: E402
 from repro_bundle import collect_repro_bundle  # noqa: E402
 
 DEFAULT_CAPTURE_DIR = Path(
@@ -54,7 +56,7 @@ def _static_tool_defs() -> list[dict[str, Any]]:
     return [
         {
             "name": "gaku_launch_game",
-            "description": "Optionally switch gakuloader.ini profile ('debug' or 'hiro') and launch the game, waiting for GakuAutoTools to come online.",
+            "description": "Optionally switch gakuloader.ini profile ('debug' or 'hiro'), clean stale Screenmanager landscape/corrupt registry residue, and launch the game.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -62,17 +64,20 @@ def _static_tool_defs() -> list[dict[str, Any]]:
                     "wait_s": {"type": "number", "default": 60.0},
                     "profile": {"type": "string", "enum": ["debug", "hiro"]},
                     "ini_path": {"type": "string"},
+                    "cleanup_registry": {"type": "boolean", "default": True},
                 },
             },
         },
         {
             "name": "gaku_stop_game",
-            "description": "Terminate the running game process (e.g. before deploying an updated plugin DLL) and wait until GakuAutoTools goes offline.",
+            "description": "Stop the running game process (graceful WM_CLOSE/QuitGuard first by default, with optional /F fallback and post-exit Screenmanager registry cleanup).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "wait_s": {"type": "number", "default": 10.0},
-                    "force": {"type": "boolean", "default": True},
+                    "force": {"type": "boolean", "default": False},
+                    "force_fallback": {"type": "boolean", "default": True},
+                    "cleanup_registry": {"type": "boolean", "default": True},
                     "process_name": {"type": "string", "default": "gakumas.exe"},
                 },
             },
@@ -320,6 +325,59 @@ def _static_tool_defs() -> list[dict[str, Any]]:
                 "required": ["name"],
             },
         },
+        {
+            "name": "gaku_trace",
+            "description": "Manage Action Trace recording (status/start/stop/recent/clear). Starting trace resolves raw tap(x,y) via UI snapshots and logs JSONL.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "start", "stop", "recent", "clear"], "default": "status"},
+                    "session_name": {"type": "string", "default": "trace"},
+                    "output_path": {"type": "string"},
+                    "capture_snapshots": {"type": "boolean", "default": True},
+                    "clear_buffer": {"type": "boolean", "default": False},
+                    "limit": {"type": "integer", "default": 40},
+                    "include_errors": {"type": "boolean", "default": True},
+                },
+            },
+        },
+        {
+            "name": "gaku_flow_list",
+            "description": "List discoverable declarative *.flow.json workflows from GakuAutoTools/flows and workspace .agents/skills/*/flows.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "gaku_flow_run",
+            "description": "Execute or dry-run a declarative *.flow.json workflow by flow name or file path, with parameter substitution, modal guards, and failure diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "flow": {"type": "string", "description": "Flow name or path to .flow.json."},
+                    "params": {"type": "object", "description": "Optional parameter overrides."},
+                    "capture_on_fail": {"type": "boolean", "default": True},
+                    "dry_run": {"type": "boolean", "default": False},
+                },
+                "required": ["flow"],
+            },
+        },
+        {
+            "name": "gaku_flow_export",
+            "description": "Export recorded Action Trace events into a de-brittled *.flow.json and optionally an Antigravity Skill directory (SKILL.md + wrapper script).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Flow / skill identifier."},
+                    "description": {"type": "string", "default": ""},
+                    "limit": {"type": "integer", "default": 60},
+                    "trace_path": {"type": "string", "description": "Optional .jsonl trace path instead of current ring buffer."},
+                    "output_flow_path": {"type": "string"},
+                    "export_skill": {"type": "boolean", "default": False},
+                    "skill_root_dir": {"type": "string"},
+                    "include_errors": {"type": "boolean", "default": False},
+                },
+                "required": ["name"],
+            },
+        },
     ]
 
 
@@ -417,7 +475,11 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
             raw_target = str(a.get("target_path") or paths.get("launcherPath") or "").strip()
             if not raw_target:
                 return {"ok": False, "error": "Game launcher not found; set GAKU_LAUNCHER_PATH / GAKU_GAME_ROOT or pass target_path"}, True
-            res = client.launch_game(Path(raw_target), wait_s=float(a.get("wait_s", 60.0)))
+            res = client.launch_game(
+                Path(raw_target),
+                wait_s=float(a.get("wait_s", 60.0)),
+                cleanup_registry=bool(a.get("cleanup_registry", True)),
+            )
             if profile_res is not None:
                 res["profile"] = profile_res
             return res, not bool(res.get("ok"))
@@ -425,7 +487,9 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
         if name == "gaku_stop_game":
             res = client.stop_game(
                 wait_s=float(a.get("wait_s", 10.0)),
-                force=bool(a.get("force", True)),
+                force=bool(a.get("force", False)),
+                force_fallback=bool(a.get("force_fallback", True)),
+                cleanup_registry=bool(a.get("cleanup_registry", True)),
                 process_name=str(a.get("process_name", "gakumas.exe")),
             )
             return res, not bool(res.get("ok"))
@@ -614,6 +678,71 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
                 return {"ok": False, "error": "Field 'arguments' must be an object"}, True
             res = client.call_tool(reg_name, raw_args or {})
             return res, (res.get("ok") is False)
+
+        if name == "gaku_trace":
+            act = str(a.get("action") or "status").strip().lower()
+            if act == "start":
+                out_p = a.get("output_path")
+                if not out_p:
+                    sname = str(a.get("session_name") or "trace").strip() or "trace"
+                    safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", sname).strip("._-") or "trace"
+                    cap_root = Path(_resolved_paths(client).get("captureDir") or DEFAULT_CAPTURE_DIR)
+                    out_p = str(cap_root / "traces" / f"{safe}.jsonl")
+                return client.recorder.start(
+                    log_path=out_p,
+                    session_name=str(a.get("session_name") or "trace"),
+                    capture_snapshots=bool(a.get("capture_snapshots", True)),
+                    clear_buffer=bool(a.get("clear_buffer", False)),
+                ), False
+            if act == "stop":
+                return client.recorder.stop(), False
+            if act == "clear":
+                return client.recorder.clear(), False
+            if act == "recent":
+                evs = client.recorder.recent(
+                    limit=int(a.get("limit", 40)),
+                    include_errors=bool(a.get("include_errors", True)),
+                )
+                return {"ok": True, "count": len(evs), "events": evs, "status": client.recorder.status()}, False
+            if act == "status":
+                return client.recorder.status(), False
+            return {"ok": False, "error": f"Unknown gaku_trace action: {act!r}"}, True
+
+        if name == "gaku_flow_list":
+            flows = discover_flows()
+            return {"ok": True, "count": len(flows), "flows": flows}, False
+
+        if name == "gaku_flow_run":
+            p_raw = a.get("params")
+            if p_raw is not None and not isinstance(p_raw, dict):
+                return {"ok": False, "error": "Field 'params' must be an object"}, True
+            cap_dir = Path(_resolved_paths(client).get("captureDir") or DEFAULT_CAPTURE_DIR)
+            res = run_flow(
+                client,
+                str(a["flow"]),
+                params=p_raw,
+                capture_dir=cap_dir,
+                capture_on_fail=bool(a.get("capture_on_fail", True)),
+                dry_run=bool(a.get("dry_run", False)),
+            )
+            return res, not bool(res.get("ok"))
+
+        if name == "gaku_flow_export":
+            trace_path = str(a.get("trace_path") or "").strip()
+            src: Any = trace_path if trace_path else client.recorder.recent(
+                limit=int(a.get("limit", 60)),
+                include_errors=bool(a.get("include_errors", False)),
+            )
+            res = export_trace_bundle(
+                src,
+                name=str(a["name"]),
+                description=str(a.get("description") or ""),
+                output_flow_path=a.get("output_flow_path"),
+                export_skill=bool(a.get("export_skill", False)),
+                skill_root_dir=a.get("skill_root_dir"),
+                include_errors=bool(a.get("include_errors", False)),
+            )
+            return res, not bool(res.get("ok"))
 
         # Dynamic plugin tool dispatch
         reg_name = _DYNAMIC_TOOL_MAP.get(name)

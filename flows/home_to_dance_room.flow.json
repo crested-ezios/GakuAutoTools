@@ -1,0 +1,232 @@
+{
+  "schemaVersion": 1,
+  "name": "home_to_dance_room",
+  "description": "Enter the 3-person Dance Practice Room (Photography) from Home, handle Home promo banners and Random Setup confirm popup, wait for Motion/Actor ready, and optionally capture a repro_bundle.",
+  "baseSize": [541, 961],
+  "params": {
+    "stage_zh": {
+      "type": "string",
+      "default": "舞蹈训练室",
+      "description": "Localized stage name (Chinese) in PhotographyPrepareStageSelectList."
+    },
+    "stage_ja": {
+      "type": "string",
+      "default": "ダンスレッスン室",
+      "description": "Japanese fallback stage name in PhotographyPrepareStageSelectList."
+    },
+    "run_repro": {
+      "type": "bool",
+      "default": false,
+      "description": "Whether to collect a synchronized Motion repro_bundle once in the dance room."
+    },
+    "repro_name": {
+      "type": "string",
+      "default": "dance_room_check",
+      "description": "Optional bundle folder prefix when run_repro=true."
+    }
+  },
+  "on_modals": [
+    {
+      "name": "dismiss_home_banner_blocking_menu",
+      "when": {
+        "top_screen": "HomeTopScreenPresenter",
+        "ui_text_none": ["拍摄", "撮影"]
+      },
+      "actions": [
+        {
+          "action": "tap_ratio",
+          "rx": 0.5,
+          "ry": 0.952,
+          "wait_ms": 1000
+        },
+        {
+          "action": "tap_ratio",
+          "rx": 0.898,
+          "ry": 0.953,
+          "wait_ms": 1200
+        }
+      ],
+      "max_triggers": 3
+    },
+    {
+      "name": "confirm_random_photography_setup",
+      "when": {
+        "active_scene": "Photography",
+        "ui_text_any": ["拍摄设置确认", "撮影設定確認", "确定", "確定", "OK"]
+      },
+      "actions": [
+        {
+          "action": "tap_node",
+          "path": "SheetRoot/Buttons/ExecuteButton",
+          "label_any": ["确定", "確定", "OK"],
+          "wait_ms": 1200
+        }
+      ],
+      "max_triggers": 2
+    }
+  ],
+  "steps": [
+    {
+      "id": "open_home_menu",
+      "action": "tap_ratio",
+      "rx": 0.898,
+      "ry": 0.953,
+      "wait_ms": 1200,
+      "when": {
+        "top_screen": "HomeTopScreenPresenter",
+        "ui_text_none": ["拍摄", "撮影"]
+      }
+    },
+    {
+      "id": "wait_menu_photo_tile",
+      "action": "wait_for",
+      "ui_texts": ["拍摄", "撮影"],
+      "exact": true,
+      "timeout_s": 4.0,
+      "when": {
+        "top_screen": "HomeTopScreenPresenter"
+      }
+    },
+    {
+      "id": "tap_menu_photo",
+      "action": "tap_text",
+      "text": ["拍摄", "撮影"],
+      "exact": true,
+      "offset_y": -35,
+      "wait_ms": 1600,
+      "when": {
+        "top_screen": "HomeTopScreenPresenter"
+      }
+    },
+    {
+      "id": "wait_photo_prepare_top",
+      "action": "wait_for",
+      "top_screen": "PhotographyPrepareTopScreenPresenter",
+      "timeout_s": 8.0,
+      "when": {
+        "active_scene_not": "Photography",
+        "top_screen_not": "PhotographyPrepareStageSelectScreenPresenter"
+      }
+    },
+    {
+      "id": "tap_idol_photography",
+      "action": "tap_text",
+      "text": ["偶像拍摄", "アイドル撮影"],
+      "exact": true,
+      "wait_ms": 1600,
+      "when": {
+        "top_screen": "PhotographyPrepareTopScreenPresenter"
+      }
+    },
+    {
+      "id": "wait_stage_select",
+      "action": "wait_for",
+      "top_screen": "PhotographyPrepareStageSelectScreenPresenter",
+      "timeout_s": 8.0,
+      "when": {
+        "active_scene_not": "Photography",
+        "active_scene_not": "danceroom"
+      }
+    },
+    {
+      "id": "select_dance_room_stage",
+      "action": "tap_node",
+      "path": "PhotographyPrepareStageSelectListCell",
+      "label_any": ["${stage_zh}", "${stage_ja}"],
+      "offset_y": -30,
+      "wait_ms": 800,
+      "when": {
+        "top_screen": "PhotographyPrepareStageSelectScreenPresenter"
+      }
+    },
+    {
+      "id": "tap_go_to_photo_setting",
+      "action": "tap_node",
+      "path": "ScreenHeaderFooterCanvas/ContentArea/ExecuteButton",
+      "label_any": ["前往拍摄准备", "撮影準備へ"],
+      "wait_ms": 2000,
+      "when": {
+        "top_screen": "PhotographyPrepareStageSelectScreenPresenter"
+      }
+    },
+    {
+      "id": "wait_photography_setting_scene",
+      "action": "wait_for",
+      "active_scene": "Photography",
+      "ui_texts": ["开始拍摄", "撮影開始"],
+      "exact": true,
+      "delta_ticks": 15,
+      "post_wait_ms": 1000,
+      "timeout_s": 25.0,
+      "when": {
+        "active_scene_not": "danceroom"
+      }
+    },
+    {
+      "id": "try_start_photo_direct",
+      "action": "tap_text",
+      "text": ["开始拍摄", "撮影開始"],
+      "exact": true,
+      "verify_after_ms": 2500,
+      "verify_scene_change": true,
+      "optional": true,
+      "when": {
+        "active_scene": "Photography"
+      }
+    },
+    {
+      "id": "random_fill_idols_if_still_setting",
+      "action": "tap_text",
+      "text": ["随机设置", "ランダム設定"],
+      "exact": true,
+      "wait_ms": 1000,
+      "when": {
+        "active_scene": "Photography",
+        "ui_text_any": ["随机设置", "ランダム設定"]
+      }
+    },
+    {
+      "id": "confirm_random_setup_if_shown",
+      "action": "tap_node",
+      "path": "PhotographySettingRandomConfirmSheet",
+      "label_any": ["确定", "確定", "OK"],
+      "wait_ms": 1200,
+      "optional": true,
+      "when": {
+        "active_scene": "Photography",
+        "ui_text_any": ["拍摄设置确认", "撮影設定確認", "将拍摄准备内容全部随机设置"]
+      }
+    },
+    {
+      "id": "start_photo_after_random",
+      "action": "tap_text",
+      "text": ["开始拍摄", "撮影開始"],
+      "exact": true,
+      "retry": 2,
+      "retry_delay_ms": 800,
+      "wait_ms": 2500,
+      "when": {
+        "active_scene": "Photography",
+        "ui_text_any": ["开始拍摄", "撮影開始"]
+      }
+    },
+    {
+      "id": "wait_dance_room_motion_ready",
+      "action": "wait_for",
+      "active_scene": "danceroom",
+      "motion_ready": true,
+      "actor_ready": true,
+      "timeout_s": 25.0
+    },
+    {
+      "id": "optional_collect_repro",
+      "action": "repro_bundle",
+      "name": "${repro_name}",
+      "delay_ms": 300,
+      "capture_3d": true,
+      "when": {
+        "param_truthy": "run_repro"
+      }
+    }
+  ]
+}

@@ -21,6 +21,7 @@ from client import (  # noqa: E402
     GakuAutoToolsClient,
     GakuClientError,
     discover_game_paths,
+    inspect_screenmanager_registry,
     read_log_tail,
 )
 
@@ -307,6 +308,30 @@ def run_doctor(
             )
         )
 
+    # 8. Unity Screenmanager registry residue check (Windows)
+    reg_info = inspect_screenmanager_registry()
+    if reg_info.get("supported") and reg_info.get("exists"):
+        vals = reg_info.get("values") or {}
+        w_val = vals.get("width", "?")
+        h_val = vals.get("height", "?")
+        mode_val = vals.get("fullscreenMode", "?")
+        anomalies = list(reg_info.get("anomalies") or [])
+        reg_ok = bool(reg_info.get("clean"))
+        checks.append(
+            _check_entry(
+                "screenmanager_registry",
+                reg_ok,
+                "info" if reg_ok else "warning",
+                (
+                    f"Unity Screenmanager registry clean ({w_val}x{h_val}, fullscreenMode={mode_val})"
+                    if reg_ok
+                    else f"Unity Screenmanager registry residue detected: {', '.join(anomalies)} ({w_val}x{h_val}, fullscreenMode={mode_val})"
+                ),
+                detail=reg_info,
+                hint="" if reg_ok else "Launch via gaku_launch_game (auto-cleans) or call cleanup_screenmanager_registry() before starting the game.",
+            )
+        )
+
     errors = sum(1 for c in checks if not c["ok"] and c["severity"] == "error")
     warnings = sum(1 for c in checks if not c["ok"] and c["severity"] == "warning")
     return {
@@ -320,6 +345,7 @@ def run_doctor(
         },
         "paths": paths,
         "plugins": {"ini": ini_plugins, "registeredOwners": {k: len(v) for k, v in tools_by_owner.items()}},
+        "registry": reg_info,
         "live": live_status,
         "checks": checks,
     }

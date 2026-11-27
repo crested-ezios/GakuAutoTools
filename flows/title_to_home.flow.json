@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "name": "title_to_home",
+  "description": "Navigate from Title screen (or boot) to clean HomeTopScreenPresenter, handling data download prompts, daily login bonus, and Home promo banners.",
+  "baseSize": [541, 961],
+  "params": {
+    "login_timeout_s": {
+      "type": "float",
+      "default": 60.0,
+      "description": "Max seconds to wait for Title -> Home login and asset loading."
+    }
+  },
+  "on_modals": [
+    {
+      "name": "confirm_data_download",
+      "when": {
+        "ui_text_any": ["数据下载", "データダウンロード", "将下载游戏数据"]
+      },
+      "actions": [
+        {
+          "action": "tap_node",
+          "path": "SheetRoot/Buttons/ExecuteButton",
+          "label_any": ["确定", "OK", "確定"],
+          "wait_ms": 2000
+        }
+      ],
+      "max_triggers": 2
+    },
+    {
+      "name": "dismiss_confirm_dialog",
+      "when": {
+        "ui_text_any": ["确定", "OK", "確定"]
+      },
+      "actions": [
+        {
+          "action": "tap_text",
+          "text": ["确定", "OK", "確定"],
+          "exact": true,
+          "wait_ms": 1500
+        }
+      ],
+      "max_triggers": 2
+    }
+  ],
+  "steps": [
+    {
+      "id": "wait_runtime_alive",
+      "action": "wait_for",
+      "delta_ticks": 3,
+      "timeout_s": 45.0,
+      "poll_ms": 500
+    },
+    {
+      "id": "wait_title_if_not_home",
+      "action": "wait_for",
+      "active_scene": "Title",
+      "timeout_s": 45.0,
+      "when": {
+        "active_scene_not": "home"
+      }
+    },
+    {
+      "id": "tap_title_start",
+      "action": "tap_ratio",
+      "rx": 0.5,
+      "ry": 0.65,
+      "wait_ms": 2000,
+      "when": {
+        "active_scene": "Title"
+      }
+    },
+    {
+      "id": "wait_home_scene",
+      "action": "wait_for",
+      "active_scene": "home",
+      "timeout_s": "${login_timeout_s}",
+      "poll_ms": 600,
+      "when": {
+        "active_scene_not": "home"
+      }
+    },
+    {
+      "id": "dismiss_login_bonus_1",
+      "action": "tap_ratio",
+      "rx": 0.5,
+      "ry": 0.955,
+      "wait_ms": 1800,
+      "when": {
+        "top_screen": "LoginBonus"
+      }
+    },
+    {
+      "id": "dismiss_login_bonus_2",
+      "action": "tap_ratio",
+      "rx": 0.5,
+      "ry": 0.955,
+      "wait_ms": 1800,
+      "when": {
+        "top_screen": "LoginBonus"
+      }
+    },
+    {
+      "id": "wait_home_top_presenter",
+      "action": "wait_for",
+      "top_screen": "HomeTopScreenPresenter",
+      "timeout_s": 15.0
+    },
+    {
+      "id": "dismiss_promo_text_1",
+      "action": "tap_ratio",
+      "rx": 0.5,
+      "ry": 0.952,
+      "wait_ms": 1200,
+      "when": {
+        "ui_text_any": ["前往", "ガシャへ", "イベントへ", "お知らせ"]
+      }
+    },
+    {
+      "id": "dismiss_promo_text_2",
+      "action": "tap_ratio",
+      "rx": 0.5,
+      "ry": 0.952,
+      "wait_ms": 1200,
+      "when": {
+        "ui_text_any": ["前往", "ガシャへ", "イベントへ", "お知らせ"]
+      }
+    },
+    {
+      "id": "dismiss_image_banner_safe_1",
+      "action": "tap_ratio",
+      "rx": 0.5,
+      "ry": 0.952,
+      "wait_ms": 900,
+      "optional": true
+    },
+    {
+      "id": "dismiss_image_banner_safe_2",
+      "action": "tap_ratio",
+      "rx": 0.5,
+      "ry": 0.952,
+      "wait_ms": 900,
+      "optional": true
+    },
+    {
+      "id": "assert_home_ready",
+      "action": "assert",
+      "active_scene": "home",
+      "top_screen": "HomeTopScreenPresenter"
+    }
+  ]
+}

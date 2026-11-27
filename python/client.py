@@ -21,6 +21,12 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+_CLIENT_HERE = Path(__file__).resolve().parent
+if str(_CLIENT_HERE) not in sys.path:
+    sys.path.insert(0, str(_CLIENT_HERE))
+
+from action_trace import ActionRecorder, resolve_ui_target_at_point  # noqa: E402
+
 
 DEFAULT_URL = "http://127.0.0.1:17170"
 DANGER_KEYWORDS: tuple[str, ...] = (
@@ -472,6 +478,227 @@ def configure_gakuloader_profile(ini_path: str | Path, mode: str) -> dict[str, A
     return {"ok": True, "mode": mode_norm, "iniPath": str(path), "plugins": dict(cp.items("plugins"))}
 
 
+UNITY_SCREENMANAGER_REG_PATH = r"Software\BANDAI NAMCO Entertainment Inc.\gakumas"
+
+# Known Unity Screenmanager HKCU DWORD entries for gakumas.exe.
+# Matching by prefix + "_h<hash>" keeps cleanup resilient while never touching
+# unrelated Unity/DMM/game keys (quality, session IDs, videokit, etc.).
+_SCREENMANAGER_KEY_SPECS: tuple[tuple[str, str, str, int | None], ...] = (
+    ("width", "Screenmanager Resolution Width_h", "Screenmanager Resolution Width_h182942802", 540),
+    ("height", "Screenmanager Resolution Height_h", "Screenmanager Resolution Height_h2627697771", 960),
+    ("windowWidth", "Screenmanager Resolution Window Width_h", "Screenmanager Resolution Window Width_h2524650974", 540),
+    ("windowHeight", "Screenmanager Resolution Window Height_h", "Screenmanager Resolution Window Height_h1684712807", 960),
+    ("fullscreenMode", "Screenmanager Fullscreen mode_h", "Screenmanager Fullscreen mode_h3630240806", 3),
+    ("useNative", "Screenmanager Resolution Use Native_h", "Screenmanager Resolution Use Native_h1405027254", 0),
+    ("defaultWidth", "Screenmanager Resolution Width Default_h", "Screenmanager Resolution Width Default_h680557497", None),
+    ("defaultHeight", "Screenmanager Resolution Height Default_h", "Screenmanager Resolution Height Default_h1380706816", None),
+)
+
+
+def _extract_screenmanager_fields(raw_items: dict[str, tuple[Any, int]]) -> tuple[dict[str, int], dict[str, str]]:
+    values: dict[str, int] = {}
+    raw_names: dict[str, str] = {}
+    for key_name, (val, _typ) in raw_items.items():
+        for field, prefix, _default_name, _target in _SCREENMANAGER_KEY_SPECS:
+            if key_name.startswith(prefix) and key_name[len(prefix) :].isdigit():
+                try:
+                    values[field] = int(val)
+                    raw_names[field] = key_name
+                except (TypeError, ValueError):
+                    pass
+                break
+    return values, raw_names
+
+
+def _analyze_screenmanager_values(values: dict[str, int]) -> list[str]:
+    anomalies: list[str] = []
+    w = values.get("width")
+    h = values.get("height")
+    ww = values.get("windowWidth")
+    wh = values.get("windowHeight")
+    mode = values.get("fullscreenMode")
+
+    if w is not None and h is not None:
+        if w <= 0 or h <= 0 or w < 200 or h < 200:
+            anomalies.append("degenerate_resolution")
+        else:
+            if w > h:
+                anomalies.append("landscape_resolution")
+            aspect = w / h
+            if aspect < 0.35 or aspect > 2.8:
+                anomalies.append("extreme_resolution_aspect")
+
+    if ww is not None and wh is not None:
+        if ww <= 0 or wh <= 0 or ww < 200 or wh < 200:
+            anomalies.append("degenerate_window_size")
+        elif ww > wh:
+            anomalies.append("landscape_window_size")
+
+    if w is not None and ww is not None and w != ww:
+        anomalies.append("width_window_mismatch")
+    if h is not None and wh is not None and h != wh:
+        anomalies.append("height_window_mismatch")
+    if mode is not None and mode != 3:
+        anomalies.append("non_windowed_fullscreen_mode")
+    return anomalies
+
+
+def _read_registry_store(reg_path: str, _store: dict[str, tuple[Any, int]] | None) -> tuple[bool, dict[str, tuple[Any, int]]]:
+    if _store is not None:
+        return True, dict(_store)
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_READ) as key:
+            items: dict[str, tuple[Any, int]] = {}
+            idx = 0
+            while True:
+                try:
+                    name, val, typ = winreg.EnumValue(key, idx)
+                    items[name] = (val, int(typ))
+                    idx += 1
+                except OSError:
+                    break
+            return True, items
+    except FileNotFoundError:
+        return False, {}
+
+
+def _write_registry_dwords(reg_path: str, updates: dict[str, int], _store: dict[str, tuple[Any, int]] | None) -> None:
+    if _store is not None:
+        for name, val in updates.items():
+            _store[name] = (int(val), 4)
+        return
+    import winreg
+
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_SET_VALUE) as key:
+        for name, val in updates.items():
+            winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, int(val))
+
+
+def inspect_screenmanager_registry(
+    *,
+    reg_path: str = UNITY_SCREENMANAGER_REG_PATH,
+    _store: dict[str, tuple[Any, int]] | None = None,
+) -> dict[str, Any]:
+    """Inspect Unity Screenmanager HKCU registry entries for landscape/aspect/size residue."""
+    key_label = f"HKCU\\{reg_path}"
+    if _store is None and sys.platform != "win32":
+        return {
+            "ok": True,
+            "supported": False,
+            "exists": False,
+            "clean": True,
+            "anomalies": [],
+            "keyPath": key_label,
+            "values": {},
+            "rawKeyNames": {},
+        }
+
+    exists, raw_items = _read_registry_store(reg_path, _store)
+    if not exists:
+        return {
+            "ok": True,
+            "supported": True,
+            "exists": False,
+            "clean": True,
+            "anomalies": [],
+            "keyPath": key_label,
+            "values": {},
+            "rawKeyNames": {},
+        }
+
+    values, raw_names = _extract_screenmanager_fields(raw_items)
+    anomalies = _analyze_screenmanager_values(values)
+    return {
+        "ok": True,
+        "supported": True,
+        "exists": True,
+        "clean": len(anomalies) == 0,
+        "anomalies": anomalies,
+        "keyPath": key_label,
+        "values": values,
+        "rawKeyNames": raw_names,
+    }
+
+
+def cleanup_screenmanager_registry(
+    *,
+    force: bool = False,
+    target_width: int = 540,
+    target_height: int = 960,
+    reg_path: str = UNITY_SCREENMANAGER_REG_PATH,
+    _store: dict[str, tuple[Any, int]] | None = None,
+) -> dict[str, Any]:
+    """Reset stale/landscape Unity Screenmanager HKCU resolution entries back to Portrait windowed defaults."""
+    tw = int(target_width)
+    th = int(target_height)
+    if tw < 200 or th < 200 or tw >= th:
+        raise ValueError(f"Expected portrait target dimensions >=200 with width < height, got {tw}x{th}")
+
+    before = inspect_screenmanager_registry(reg_path=reg_path, _store=_store)
+    if not before.get("supported", True):
+        return {
+            "ok": True,
+            "supported": False,
+            "exists": False,
+            "cleaned": False,
+            "reason": "unsupported_platform",
+            "before": before,
+            "after": before,
+        }
+    if not before.get("exists"):
+        return {
+            "ok": True,
+            "supported": True,
+            "exists": False,
+            "cleaned": False,
+            "reason": "registry_key_missing",
+            "before": before,
+            "after": before,
+        }
+    if before.get("clean") and not force:
+        return {
+            "ok": True,
+            "supported": True,
+            "exists": True,
+            "cleaned": False,
+            "reason": "already_clean",
+            "before": before,
+            "after": before,
+        }
+
+    target_by_field = {
+        "width": tw,
+        "height": th,
+        "windowWidth": tw,
+        "windowHeight": th,
+        "fullscreenMode": 3,
+        "useNative": 0,
+    }
+    raw_names = before.get("rawKeyNames") or {}
+    updates: dict[str, int] = {}
+    for field, _prefix, fallback_name, default_val in _SCREENMANAGER_KEY_SPECS:
+        if default_val is None:
+            continue
+        reg_name = str(raw_names.get(field) or fallback_name)
+        updates[reg_name] = int(target_by_field.get(field, default_val))
+
+    _write_registry_dwords(reg_path, updates, _store)
+    after = inspect_screenmanager_registry(reg_path=reg_path, _store=_store)
+    return {
+        "ok": bool(after.get("clean")),
+        "supported": True,
+        "exists": True,
+        "cleaned": True,
+        "reason": "forced" if (force and before.get("clean")) else "anomalies_repaired",
+        "anomalies": list(before.get("anomalies") or []),
+        "updatedKeys": updates,
+        "before": before,
+        "after": after,
+    }
+
+
 class GakuAutoToolsClient:
     """HTTP client for GakuAutoTools.dll local loopback server."""
 
@@ -484,6 +711,7 @@ class GakuAutoToolsClient:
         self.base_url = (base_url or default_base_url()).rstrip("/")
         self.token = default_token() if token is None else (token or None)
         self.timeout = float(timeout)
+        self.recorder = ActionRecorder()
 
     def _request(
         self,
@@ -546,7 +774,9 @@ class GakuAutoToolsClient:
         return self._json("GET", "/health", timeout=2.0)
 
     def status(self) -> dict[str, Any]:
-        return self._json("GET", "/status")
+        res = self._json("GET", "/status")
+        self.recorder.update_scene_hint(res)
+        return res
 
     def list_tools(self) -> dict[str, Any]:
         return self._json("GET", "/tools")
@@ -558,15 +788,34 @@ class GakuAutoToolsClient:
         *,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        return self._json(
-            "POST",
-            "/call",
-            json_body={
-                "name": str(name),
-                "arguments": arguments if arguments is not None else {},
-            },
-            timeout=timeout,
-        )
+        args = arguments if arguments is not None else {}
+        t0 = time.monotonic()
+        try:
+            res = self._json(
+                "POST",
+                "/call",
+                json_body={"name": str(name), "arguments": args},
+                timeout=timeout,
+            )
+        except GakuClientError as e:
+            if not self.recorder.in_internal_probe:
+                self.recorder.record(
+                    "call_tool",
+                    {"name": str(name), "arguments": args},
+                    ok=False,
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    error=str(e),
+                )
+            raise
+        if not self.recorder.in_internal_probe:
+            self.recorder.record(
+                "call_tool",
+                {"name": str(name), "arguments": args},
+                ok=(res.get("ok") is not False),
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                error=str(res.get("error") or ""),
+            )
+        return res
 
     def ui_snapshot(
         self,
@@ -585,7 +834,9 @@ class GakuAutoToolsClient:
         attempts = max(1, int(retries) + 1)
         for attempt in range(attempts):
             try:
-                return self._json("GET", "/ui/snapshot", query=q)
+                res = self._json("GET", "/ui/snapshot", query=q)
+                self.recorder.update_scene_hint(res)
+                return res
             except GakuProtocolError as e:
                 if e.status == 503 and "main thread" in e.message.lower() and attempt + 1 < attempts:
                     time.sleep(0.4)
@@ -601,6 +852,24 @@ class GakuAutoToolsClient:
         activate: bool = False,
         wait_ms: int = 0,
     ) -> dict[str, Any]:
+        trace_ctx: dict[str, Any] | None = None
+        if not self.recorder.in_internal_probe:
+            if self.recorder.capture_snapshots:
+                try:
+                    with self.recorder.internal_probe():
+                        snap = self.ui_snapshot(include_buttons=True)
+                    trace_ctx = resolve_ui_target_at_point(snap, int(x), int(y))
+                except GakuClientError:
+                    trace_ctx = None
+            if trace_ctx is None:
+                sz = self.recorder.last_client_size()
+                if sz and sz[0] > 0 and sz[1] > 0:
+                    trace_ctx = {
+                        "clientSize": [sz[0], sz[1]],
+                        "ratio": [round(int(x) / float(sz[0]), 5), round(int(y) / float(sz[1]), 5)],
+                    }
+
+        t0 = time.monotonic()
         res = self._json(
             "POST",
             "/input/tap",
@@ -609,6 +878,22 @@ class GakuAutoToolsClient:
         if wait_ms > 0:
             time.sleep(min(10.0, wait_ms / 1000.0))
             res["waitedMs"] = int(min(10000, wait_ms))
+        if not self.recorder.in_internal_probe:
+            self.recorder.record(
+                "tap",
+                {
+                    "x": int(x),
+                    "y": int(y),
+                    "hold_ms": int(hold_ms),
+                    "activate": bool(activate),
+                    "wait_ms": int(wait_ms),
+                },
+                ok=bool(res.get("ok", True)),
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                active_scene=trace_ctx.get("activeScene") if trace_ctx and "activeScene" in trace_ctx else None,
+                top_screen=trace_ctx.get("topScreen") if trace_ctx and "topScreen" in trace_ctx else None,
+                context=trace_ctx,
+            )
         return res
 
     def swipe(
@@ -623,7 +908,8 @@ class GakuAutoToolsClient:
         fps: int = 60,
         activate: bool = False,
     ) -> dict[str, Any]:
-        return self._json(
+        t0 = time.monotonic()
+        res = self._json(
             "POST",
             "/input/swipe",
             json_body={
@@ -637,15 +923,58 @@ class GakuAutoToolsClient:
                 "activate": bool(activate),
             },
         )
+        if not self.recorder.in_internal_probe:
+            sz = self.recorder.last_client_size()
+            ctx: dict[str, Any] | None = None
+            if sz and sz[0] > 0 and sz[1] > 0:
+                ctx = {
+                    "clientSize": [sz[0], sz[1]],
+                    "ratios": [
+                        round(int(x1) / float(sz[0]), 5),
+                        round(int(y1) / float(sz[1]), 5),
+                        round(int(x2) / float(sz[0]), 5),
+                        round(int(y2) / float(sz[1]), 5),
+                    ],
+                }
+            self.recorder.record(
+                "swipe",
+                {
+                    "x1": int(x1),
+                    "y1": int(y1),
+                    "x2": int(x2),
+                    "y2": int(y2),
+                    "duration_ms": int(duration_ms),
+                    "hold_ms": int(hold_ms),
+                    "fps": int(fps),
+                    "activate": bool(activate),
+                },
+                ok=bool(res.get("ok", True)),
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                context=ctx,
+            )
+        return res
 
     def set_input_guard(self, enabled: bool) -> dict[str, Any]:
-        return self._json("POST", "/input/guard", json_body={"enabled": bool(enabled)})
+        res = self._json("POST", "/input/guard", json_body={"enabled": bool(enabled)})
+        if not self.recorder.in_internal_probe:
+            self.recorder.record("set_input_guard", {"enabled": bool(enabled)}, ok=bool(res.get("ok", True)))
+        return res
 
     def fit_window(self) -> dict[str, Any]:
-        return self._json("POST", "/window/fit", json_body={})
+        res = self._json("POST", "/window/fit", json_body={})
+        if not self.recorder.in_internal_probe:
+            self.recorder.record("fit_window", {}, ok=bool(res.get("ok", True)))
+        return res
 
     def resize_window(self, width: int, height: int) -> dict[str, Any]:
-        return self._json("POST", "/window/resize", json_body={"width": int(width), "height": int(height)})
+        res = self._json("POST", "/window/resize", json_body={"width": int(width), "height": int(height)})
+        if not self.recorder.in_internal_probe:
+            self.recorder.record(
+                "resize_window",
+                {"width": int(width), "height": int(height)},
+                ok=bool(res.get("ok", True)),
+            )
+        return res
 
     def frame_bgr(self, *, width: int = 0, height: int = 0) -> tuple[Any, dict[str, str]]:
         q = {"width": width, "height": height}
@@ -769,13 +1098,14 @@ class GakuAutoToolsClient:
         include_motion_context: bool = False,
     ) -> dict[str, Any]:
         """Capture two frames separated by delay_ms and compute pixel-diff stats (preserving frame provenance metadata)."""
-        mc_before = self._read_motion_context_snapshot() if include_motion_context else None
-        bgr_a, meta_a = self.capture_window_frame(method=method)
-        sleep_s = max(0.0, min(15.0, float(delay_ms) / 1000.0))
-        if sleep_s > 0:
-            time.sleep(sleep_s)
-        bgr_b, meta_b = self.capture_window_frame(method=method)
-        mc_after = self._read_motion_context_snapshot() if include_motion_context else None
+        with self.recorder.internal_probe():
+            mc_before = self._read_motion_context_snapshot() if include_motion_context else None
+            bgr_a, meta_a = self.capture_window_frame(method=method)
+            sleep_s = max(0.0, min(15.0, float(delay_ms) / 1000.0))
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+            bgr_b, meta_b = self.capture_window_frame(method=method)
+            mc_after = self._read_motion_context_snapshot() if include_motion_context else None
 
         same_source = (
             meta_a.get("backend") == meta_b.get("backend")
@@ -904,23 +1234,31 @@ class GakuAutoToolsClient:
         if not query:
             raise ValueError("Field 'text' must be non-empty")
 
-        snap = self.ui_snapshot(filter_text=query, include_buttons=True)
+        t0 = time.monotonic()
+        with self.recorder.internal_probe():
+            snap = self.ui_snapshot(filter_text=query, include_buttons=True)
         before_scene = str(snap.get("activeScene") or "")
         before_top = str(snap.get("topScreen") or "")
         if expected_scene and expected_scene.lower() not in before_scene.lower():
-            return {
+            res = {
                 "ok": False,
                 "error": f"Precondition mismatch: expected activeScene containing {expected_scene!r}, got {before_scene!r}",
                 "activeScene": before_scene,
                 "topScreen": before_top,
             }
+            if not self.recorder.in_internal_probe:
+                self.recorder.record("tap_text", {"text": query, "expected_scene": expected_scene}, ok=False, elapsed_ms=int((time.monotonic() - t0) * 1000), active_scene=before_scene, top_screen=before_top, error=res["error"])
+            return res
         if expected_top_screen and expected_top_screen.lower() not in before_top.lower():
-            return {
+            res = {
                 "ok": False,
                 "error": f"Precondition mismatch: expected topScreen containing {expected_top_screen!r}, got {before_top!r}",
                 "activeScene": before_scene,
                 "topScreen": before_top,
             }
+            if not self.recorder.in_internal_probe:
+                self.recorder.record("tap_text", {"text": query, "expected_top_screen": expected_top_screen}, ok=False, elapsed_ms=int((time.monotonic() - t0) * 1000), active_scene=before_scene, top_screen=before_top, error=res["error"])
+            return res
 
         cw = int(snap.get("clientWidth") or 0)
         ch = int(snap.get("clientHeight") or 0)
@@ -994,7 +1332,8 @@ class GakuAutoToolsClient:
 
         tx = int(chosen["center"][0]) + int(offset_x)
         ty = int(chosen["center"][1]) + int(offset_y)
-        tap_res = self.tap(tx, ty, hold_ms=hold_ms, activate=activate, wait_ms=wait_ms)
+        with self.recorder.internal_probe():
+            tap_res = self.tap(tx, ty, hold_ms=hold_ms, activate=activate, wait_ms=wait_ms)
 
         out: dict[str, Any] = {
             "ok": True,
@@ -1011,7 +1350,8 @@ class GakuAutoToolsClient:
             settle_ms = max(0, min(5000, int(verify_after_ms) if int(verify_after_ms) > 0 else 250))
             if settle_ms > 0:
                 time.sleep(settle_ms / 1000.0)
-            after_snap = self.ui_snapshot(filter_text="", include_buttons=True)
+            with self.recorder.internal_probe():
+                after_snap = self.ui_snapshot(filter_text="", include_buttons=True)
             after_scene = str(after_snap.get("activeScene") or "")
             after_top = str(after_snap.get("topScreen") or "")
             scene_changed = (after_scene != before_scene) or (after_top != before_top)
@@ -1036,6 +1376,32 @@ class GakuAutoToolsClient:
                 "afterScene": after_scene,
                 "afterTopScreen": after_top,
             }
+        if not self.recorder.in_internal_probe:
+            ratio = [round(tx / float(cw), 5), round(ty / float(ch), 5)] if (cw > 0 and ch > 0) else None
+            self.recorder.record(
+                "tap_text",
+                {
+                    "text": query,
+                    "exact": bool(exact),
+                    "index": int(index),
+                    "offset_x": int(offset_x),
+                    "offset_y": int(offset_y),
+                    "hold_ms": int(hold_ms),
+                    "wait_ms": int(wait_ms),
+                    "require_unique": bool(require_unique),
+                    "expected_scene": expected_scene,
+                    "expected_top_screen": expected_top_screen,
+                    "verify_after_ms": int(verify_after_ms),
+                    "verify_text_gone": bool(verify_text_gone),
+                    "verify_scene_change": bool(verify_scene_change),
+                },
+                ok=bool(out.get("ok")),
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                active_scene=before_scene,
+                top_screen=before_top,
+                matched={**out["matched"], "path": chosen.get("path", "")},
+                context={"clientSize": [cw, ch], **({"ratio": ratio} if ratio else {})},
+            )
         return out
 
     def wait_for(
@@ -1058,110 +1424,167 @@ class GakuAutoToolsClient:
         base_ticks: int | None = None
         last_err: str = ""
         last_status: dict[str, Any] | None = None
+        last_snap: dict[str, Any] | None = None
+
+        def _rec_wait(res: dict[str, Any]) -> dict[str, Any]:
+            if not self.recorder.in_internal_probe:
+                w_args: dict[str, Any] = {}
+                if active_scene:
+                    w_args["active_scene"] = active_scene
+                if top_screen:
+                    w_args["top_screen"] = top_screen
+                if ui_text:
+                    w_args["ui_text"] = ui_text
+                if motion_ready is not None:
+                    w_args["motion_ready"] = bool(motion_ready)
+                if actor_ready is not None:
+                    w_args["actor_ready"] = bool(actor_ready)
+                if physics_ready is not None:
+                    w_args["physics_ready"] = bool(physics_ready)
+                if delta_ticks:
+                    w_args["delta_ticks"] = int(delta_ticks)
+                w_args["timeout_s"] = float(timeout_s)
+                self.recorder.record(
+                    "wait_for",
+                    w_args,
+                    ok=bool(res.get("ok")),
+                    elapsed_ms=int(res.get("elapsedMs", 0)),
+                    active_scene=str(last_snap.get("activeScene") or "") if last_snap else None,
+                    top_screen=str(last_snap.get("topScreen") or "") if last_snap else None,
+                    matched=res.get("matchedText"),
+                    error=str(res.get("error") or ""),
+                )
+            return res
 
         while True:
+            wait_result: dict[str, Any] | None = None
             try:
-                st = self.status()
-                last_status = st
-                if base_ticks is None:
-                    base_ticks = int(st.get("ticks") or 0)
+                with self.recorder.internal_probe():
+                    st = self.status()
+                    last_status = st
+                    if base_ticks is None:
+                        base_ticks = int(st.get("ticks") or 0)
 
-                ok = True
-                matched_text: dict[str, Any] | None = None
+                    ok = True
+                    matched_text: dict[str, Any] | None = None
 
-                if delta_ticks > 0 and (int(st.get("ticks") or 0) - base_ticks) < int(delta_ticks):
-                    ok = False
-
-                if ok and motion_ready is not None:
-                    if "motion" in st:
-                        m_ready = bool((st.get("motion") or {}).get("ready"))
-                    else:
-                        try:
-                            m_res = self.call_tool("motion.status")
-                            m_ready = bool(m_res.get("ready"))
-                        except GakuProtocolError as e:
-                            if e.status != 404:
-                                raise
-                            m_res = self.call_tool("motion.list")
-                            m_ready = bool(m_res.get("available"))
-                    if m_ready != bool(motion_ready):
+                    if delta_ticks > 0 and (int(st.get("ticks") or 0) - base_ticks) < int(delta_ticks):
                         ok = False
 
-                if ok and actor_ready is not None:
-                    if "actor" in st:
-                        act = st.get("actor") or {}
-                        a_ready = bool(act.get("actorToken", 0)) or (bool(act.get("activeTickRecent")) and int(st.get("actorTicks") or 0) > 0)
-                    else:
-                        a_ready = False
-                        try:
-                            m_st = self.call_tool("motion.status")
-                            act = m_st.get("actor") or {}
-                            a_ready = bool(act.get("actorToken", 0))
-                        except GakuProtocolError as e:
-                            if e.status != 404:
-                                raise
-                        if not a_ready:
-                            a_ready = int(st.get("actorTicks") or 0) > 0
-                    if a_ready != bool(actor_ready):
-                        ok = False
-
-                if ok and physics_ready:
-                    try:
-                        phys = self.call_tool("diag.physics")
-                    except GakuProtocolError as e:
-                        if e.status != 404:
-                            raise
-                        phys = self.call_tool("motion.diag_physics")
-                    if not phys.get("available"):
-                        ok = False
-
-                if ok and (active_scene or top_screen or ui_text):
-                    snap = self.ui_snapshot(filter_text=ui_text or "", include_buttons=False)
-                    if active_scene and active_scene.lower() not in str(snap.get("activeScene") or "").lower():
-                        ok = False
-                    if ok and top_screen and top_screen.lower() not in str(snap.get("topScreen") or "").lower():
-                        ok = False
-                    if ok and ui_text:
-                        hits = [
-                            {"text": str(t.get("text") or ""), "center": t.get("center")}
-                            for t in (snap.get("texts") or [])
-                            if ui_text.lower() in str(t.get("text") or "").lower()
-                        ]
-                        if not hits:
-                            ok = False
+                    if ok and motion_ready is not None:
+                        if "motion" in st:
+                            m_ready = bool((st.get("motion") or {}).get("ready"))
                         else:
-                            matched_text = hits[0]
+                            try:
+                                m_res = self.call_tool("motion.status")
+                                m_ready = bool(m_res.get("ready"))
+                            except GakuProtocolError as e:
+                                if e.status != 404:
+                                    raise
+                                m_res = self.call_tool("motion.list")
+                                m_ready = bool(m_res.get("available"))
+                        if m_ready != bool(motion_ready):
+                            ok = False
 
-                if ok:
-                    out: dict[str, Any] = {
-                        "ok": True,
-                        "elapsedMs": int((time.monotonic() - start) * 1000),
-                        "status": st,
-                    }
-                    if matched_text is not None:
-                        out["matchedText"] = matched_text
-                    return out
+                    if ok and actor_ready is not None:
+                        if "actor" in st:
+                            act = st.get("actor") or {}
+                            a_ready = bool(act.get("actorToken", 0)) or (bool(act.get("activeTickRecent")) and int(st.get("actorTicks") or 0) > 0)
+                        else:
+                            a_ready = False
+                            try:
+                                m_st = self.call_tool("motion.status")
+                                act = m_st.get("actor") or {}
+                                a_ready = bool(act.get("actorToken", 0))
+                            except GakuProtocolError as e:
+                                if e.status != 404:
+                                    raise
+                            if not a_ready:
+                                a_ready = int(st.get("actorTicks") or 0) > 0
+                        if a_ready != bool(actor_ready):
+                            ok = False
+
+                    if ok and physics_ready:
+                        try:
+                            phys = self.call_tool("diag.physics")
+                        except GakuProtocolError as e:
+                            if e.status != 404:
+                                raise
+                            phys = self.call_tool("motion.diag_physics")
+                        if not phys.get("available"):
+                            ok = False
+
+                    if ok and (active_scene or top_screen or ui_text):
+                        snap = self.ui_snapshot(filter_text=ui_text or "", include_buttons=False)
+                        last_snap = snap
+                        if active_scene and active_scene.lower() not in str(snap.get("activeScene") or "").lower():
+                            ok = False
+                        if ok and top_screen and top_screen.lower() not in str(snap.get("topScreen") or "").lower():
+                            ok = False
+                        if ok and ui_text:
+                            hits = [
+                                {"text": str(t.get("text") or ""), "center": t.get("center"), "path": str(t.get("path") or "")}
+                                for t in (snap.get("texts") or [])
+                                if ui_text.lower() in str(t.get("text") or "").lower()
+                            ]
+                            if not hits:
+                                ok = False
+                            else:
+                                matched_text = hits[0]
+
+                    if ok:
+                        wait_result = {
+                            "ok": True,
+                            "elapsedMs": int((time.monotonic() - start) * 1000),
+                            "status": st,
+                        }
+                        if matched_text is not None:
+                            wait_result["matchedText"] = matched_text
             except GakuClientError as e:
                 last_err = str(e)
 
+            if wait_result is not None:
+                return _rec_wait(wait_result)
+
             if time.monotonic() >= deadline:
-                return {
-                    "ok": False,
-                    "error": f"Timed out after {timeout_s:.1f}s waiting for condition"
-                    + (f" ({last_err})" if last_err else ""),
-                    "elapsedMs": int((time.monotonic() - start) * 1000),
-                    **({"lastStatus": last_status} if last_status is not None else {}),
-                }
+                return _rec_wait(
+                    {
+                        "ok": False,
+                        "error": f"Timed out after {timeout_s:.1f}s waiting for condition"
+                        + (f" ({last_err})" if last_err else ""),
+                        "elapsedMs": int((time.monotonic() - start) * 1000),
+                        **({"lastStatus": last_status} if last_status is not None else {}),
+                    }
+                )
             time.sleep(interval_s)
+
+    def _wait_for_offline(self, deadline: float) -> bool:
+        while time.monotonic() < deadline:
+            try:
+                self.health()
+                time.sleep(0.25)
+            except GakuOfflineError:
+                return True
+            except GakuClientError:
+                time.sleep(0.25)
+        try:
+            self.health()
+            return False
+        except GakuOfflineError:
+            return True
+        except GakuClientError:
+            return False
 
     def stop_game(
         self,
         *,
         wait_s: float = 10.0,
-        force: bool = True,
+        force: bool = False,
+        force_fallback: bool = True,
+        cleanup_registry: bool = True,
         process_name: str = "gakumas.exe",
     ) -> dict[str, Any]:
-        """Stop the running game process and wait until GakuAutoTools goes offline."""
+        """Stop the running game process (graceful WM_CLOSE first by default) and optionally clean Screenmanager residue."""
         if sys.platform != "win32":
             raise GakuClientError("stop_game is only supported on Windows")
 
@@ -1171,6 +1594,11 @@ class GakuAutoToolsClient:
         except GakuClientError:
             was_online = False
 
+        total_wait = max(0.5, float(wait_s))
+        overall_deadline = time.monotonic() + total_wait
+
+        forced_fallback_used = False
+        mode = "forced" if force else "graceful"
         cmd = ["taskkill", "/IM", process_name]
         if force:
             cmd.append("/F")
@@ -1178,33 +1606,78 @@ class GakuAutoToolsClient:
         out_txt = (proc.stdout or "").strip()
         err_txt = (proc.stderr or "").strip()
 
-        deadline = time.monotonic() + max(0.5, float(wait_s))
-        while time.monotonic() < deadline:
-            try:
-                self.health()
-                time.sleep(0.25)
-            except GakuOfflineError:
-                return {
-                    "ok": True,
-                    "processName": process_name,
-                    "wasOnline": was_online,
-                    "returncode": int(proc.returncode),
-                    "message": out_txt or err_txt or "stopped",
-                }
-            except GakuClientError:
-                time.sleep(0.25)
+        if force:
+            grace_deadline = overall_deadline
+        elif force_fallback:
+            grace_budget = min(total_wait, max(0.5, total_wait * 0.6))
+            grace_deadline = time.monotonic() + grace_budget
+        else:
+            grace_deadline = overall_deadline
+
+        # If process wasn't running at all and endpoint is already offline, return quickly.
+        not_found = (not was_online) and (proc.returncode != 0) and ("not found" in err_txt.lower() or "找不到" in err_txt)
+        went_offline = self._wait_for_offline(time.monotonic() + 0.01 if not_found else grace_deadline)
+
+        if (not went_offline) and (not force) and force_fallback and time.monotonic() < overall_deadline:
+            forced_fallback_used = True
+            mode = "graceful_then_forced"
+            proc_f = subprocess.run(["taskkill", "/IM", process_name, "/F"], capture_output=True, text=True, check=False)
+            f_out = (proc_f.stdout or "").strip()
+            f_err = (proc_f.stderr or "").strip()
+            if f_out or f_err:
+                out_txt = f"{out_txt} | fallback: {f_out or f_err}".strip(" |")
+            proc = proc_f
+            went_offline = self._wait_for_offline(overall_deadline)
+
+        if went_offline:
+            reg_cleanup = (
+                cleanup_screenmanager_registry()
+                if cleanup_registry
+                else {"ok": True, "cleaned": False, "reason": "disabled"}
+            )
+            return {
+                "ok": True,
+                "processName": process_name,
+                "wasOnline": was_online,
+                "mode": mode,
+                "forcedFallback": forced_fallback_used,
+                "returncode": int(proc.returncode),
+                "message": out_txt or err_txt or "stopped",
+                "registryCleanup": reg_cleanup,
+            }
 
         return {
             "ok": False,
             "processName": process_name,
+            "mode": mode,
+            "forcedFallback": forced_fallback_used,
             "returncode": int(proc.returncode),
-            "error": f"Game still reachable after {wait_s:.1f}s ({out_txt or err_txt})",
+            "error": f"Game still reachable after {total_wait:.1f}s ({out_txt or err_txt})",
         }
 
-    def launch_game(self, target_path: str | Path, *, wait_s: float = 60.0) -> dict[str, Any]:
+    def launch_game(
+        self,
+        target_path: str | Path,
+        *,
+        wait_s: float = 60.0,
+        cleanup_registry: bool = True,
+    ) -> dict[str, Any]:
         target = Path(target_path)
         if not target.exists():
             raise FileNotFoundError(f"Game launcher not found: {target}")
+
+        already_online = False
+        try:
+            already_online = bool(self.health().get("ok"))
+        except GakuClientError:
+            already_online = False
+
+        if not cleanup_registry:
+            reg_cleanup: dict[str, Any] = {"ok": True, "cleaned": False, "reason": "disabled"}
+        elif already_online:
+            reg_cleanup = {"ok": True, "cleaned": False, "reason": "skipped_game_already_online"}
+        else:
+            reg_cleanup = cleanup_screenmanager_registry()
 
         if target.suffix.lower() == ".lnk":
             os.startfile(str(target))
@@ -1222,11 +1695,15 @@ class GakuAutoToolsClient:
             try:
                 h = self.health()
                 if h.get("ok"):
-                    return {"ok": True, "launched": str(target), "health": h}
+                    return {"ok": True, "launched": str(target), "health": h, "registryCleanup": reg_cleanup}
             except GakuClientError as e:
                 last_err = str(e)
             time.sleep(0.5)
-        return {"ok": False, "error": f"Timed out waiting {wait_s:.0f}s for GakuAutoTools: {last_err}"}
+        return {
+            "ok": False,
+            "error": f"Timed out waiting {wait_s:.0f}s for GakuAutoTools: {last_err}",
+            "registryCleanup": reg_cleanup,
+        }
 
 
 def compact_ui_snapshot(

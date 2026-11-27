@@ -11,19 +11,23 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import client as client_mod  # noqa: E402
 from client import (  # noqa: E402
     GakuAutoToolsClient,
     GakuClientError,
     GakuOfflineError,
     GakuProtocolError,
     _encode_png_bgr24_stdlib,
+    cleanup_screenmanager_registry,
     configure_gakuloader_profile,
+    inspect_screenmanager_registry,
 )
 from doctor import run_doctor  # noqa: E402
 import gaku_mcp_server  # noqa: E402
@@ -987,6 +991,141 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
             env["GAKU_LOADER_LOG"] = str(log_file)
             cli_res = subprocess.run([sys.executable, "-c", stdlib_script], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(cli_res.returncode, 0, cli_res.stderr)
+
+    def test_screenmanager_registry_cleanup_and_lifecycle_defaults(self) -> None:
+        # 1. Clean portrait store -> no-op
+        clean_store = {
+            "Screenmanager Resolution Width_h182942802": (540, 4),
+            "Screenmanager Resolution Height_h2627697771": (960, 4),
+            "Screenmanager Resolution Window Width_h2524650974": (540, 4),
+            "Screenmanager Resolution Window Height_h1684712807": (960, 4),
+            "Screenmanager Fullscreen mode_h3630240806": (3, 4),
+            "Screenmanager Resolution Use Native_h1405027254": (0, 4),
+            "Screenmanager Resolution Width Default_h680557497": (720, 4),
+            "UnityGraphicsQuality_h1669003810": (4, 4),
+        }
+        insp_clean = inspect_screenmanager_registry(_store=clean_store)
+        self.assertTrue(insp_clean["clean"])
+        self.assertEqual(insp_clean["anomalies"], [])
+        noop = cleanup_screenmanager_registry(_store=clean_store)
+        self.assertFalse(noop["cleaned"])
+        self.assertEqual(noop["reason"], "already_clean")
+
+        # 2. Stale landscape 960x540 + fullscreen mode residue -> repaired without touching unrelated keys
+        dirty_store = {
+            "Screenmanager Resolution Width_h182942802": (960, 4),
+            "Screenmanager Resolution Height_h2627697771": (540, 4),
+            "Screenmanager Resolution Window Width_h2524650974": (960, 4),
+            "Screenmanager Resolution Window Height_h1684712807": (540, 4),
+            "Screenmanager Fullscreen mode_h3630240806": (1, 4),
+            "Screenmanager Resolution Use Native_h1405027254": (1, 4),
+            "Screenmanager Resolution Width Default_h680557497": (720, 4),
+            "UnityGraphicsQuality_h1669003810": (4, 4),
+            "UUID_h2089085384": (b"keep-me\x00", 3),
+        }
+        insp_dirty = inspect_screenmanager_registry(_store=dirty_store)
+        self.assertFalse(insp_dirty["clean"])
+        self.assertIn("landscape_resolution", insp_dirty["anomalies"])
+        self.assertIn("landscape_window_size", insp_dirty["anomalies"])
+        self.assertIn("non_windowed_fullscreen_mode", insp_dirty["anomalies"])
+
+        repaired = cleanup_screenmanager_registry(_store=dirty_store)
+        self.assertTrue(repaired["ok"])
+        self.assertTrue(repaired["cleaned"])
+        self.assertTrue(repaired["after"]["clean"])
+        self.assertEqual(dirty_store["Screenmanager Resolution Width_h182942802"], (540, 4))
+        self.assertEqual(dirty_store["Screenmanager Resolution Height_h2627697771"], (960, 4))
+        self.assertEqual(dirty_store["Screenmanager Fullscreen mode_h3630240806"], (3, 4))
+        self.assertEqual(dirty_store["Screenmanager Resolution Use Native_h1405027254"], (0, 4))
+        self.assertEqual(dirty_store["Screenmanager Resolution Width Default_h680557497"], (720, 4))
+        self.assertEqual(dirty_store["UnityGraphicsQuality_h1669003810"], (4, 4))
+        self.assertEqual(dirty_store["UUID_h2089085384"], (b"keep-me\x00", 3))
+
+        # 3. MCP tool schema defaults for gaku_stop_game and gaku_launch_game
+        listed = handle_rpc(self.client, {"jsonrpc": "2.0", "id": 30, "method": "tools/list", "params": {}})["result"]["tools"]
+        by_name = {t["name"]: t for t in listed}
+        stop_props = by_name["gaku_stop_game"]["inputSchema"]["properties"]
+        launch_props = by_name["gaku_launch_game"]["inputSchema"]["properties"]
+        self.assertFalse(stop_props["force"]["default"])
+        self.assertTrue(stop_props["force_fallback"]["default"])
+        self.assertTrue(stop_props["cleanup_registry"]["default"])
+        self.assertTrue(launch_props["cleanup_registry"]["default"])
+
+        # 4. stop_game graceful-first (no /F), fallback /F on hang, and explicit force=True
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(client_mod, "cleanup_screenmanager_registry", return_value={"ok": True, "cleaned": True}) as m_clean,
+            mock.patch.object(client_mod.subprocess, "run", return_value=subprocess.CompletedProcess(["taskkill"], 0, "SUCCESS", "")) as m_run,
+            mock.patch.object(self.client, "health", side_effect=[{"ok": True}, GakuOfflineError("offline")]),
+        ):
+            res_grace = self.client.stop_game(wait_s=2.0)
+            self.assertTrue(res_grace["ok"])
+            self.assertEqual(res_grace["mode"], "graceful")
+            self.assertFalse(res_grace["forcedFallback"])
+            self.assertEqual(m_run.call_args[0][0], ["taskkill", "/IM", "gakumas.exe"])
+            m_clean.assert_called_once()
+
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(client_mod, "cleanup_screenmanager_registry", return_value={"ok": True, "cleaned": False}) as m_clean2,
+            mock.patch.object(client_mod.subprocess, "run", return_value=subprocess.CompletedProcess(["taskkill"], 0, "SUCCESS", "")) as m_run2,
+            mock.patch.object(self.client, "health", side_effect=[{"ok": True}, {"ok": True}]),
+            mock.patch.object(self.client, "_wait_for_offline", side_effect=[False, True]),
+        ):
+            res_fb = self.client.stop_game(wait_s=2.0)
+            self.assertTrue(res_fb["ok"])
+            self.assertEqual(res_fb["mode"], "graceful_then_forced")
+            self.assertTrue(res_fb["forcedFallback"])
+            self.assertEqual(m_run2.call_count, 2)
+            self.assertEqual(m_run2.call_args_list[0][0][0], ["taskkill", "/IM", "gakumas.exe"])
+            self.assertEqual(m_run2.call_args_list[1][0][0], ["taskkill", "/IM", "gakumas.exe", "/F"])
+            m_clean2.assert_called_once()
+
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(client_mod, "cleanup_screenmanager_registry", return_value={"ok": True, "cleaned": False}),
+            mock.patch.object(client_mod.subprocess, "run", return_value=subprocess.CompletedProcess(["taskkill"], 0, "SUCCESS", "")) as m_run3,
+            mock.patch.object(self.client, "health", side_effect=[{"ok": True}, GakuOfflineError("offline")]),
+        ):
+            res_force = self.client.stop_game(wait_s=2.0, force=True)
+            self.assertTrue(res_force["ok"])
+            self.assertEqual(res_force["mode"], "forced")
+            self.assertEqual(m_run3.call_args[0][0], ["taskkill", "/IM", "gakumas.exe", "/F"])
+
+        # 5. launch_game pre-launch registry cleanup and doctor screenmanager check
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "gakumas.exe"
+            fake_exe.write_bytes(b"MZ")
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(client_mod, "cleanup_screenmanager_registry", return_value={"ok": True, "cleaned": True, "anomalies": ["landscape_resolution"]}) as m_lclean,
+                mock.patch.object(client_mod.subprocess, "Popen") as m_popen,
+                mock.patch.object(self.client, "health", side_effect=[GakuOfflineError("offline"), {"ok": True}]),
+            ):
+                lres = self.client.launch_game(fake_exe, wait_s=5.0)
+                self.assertTrue(lres["ok"])
+                self.assertTrue(lres["registryCleanup"]["cleaned"])
+                m_lclean.assert_called_once()
+                m_popen.assert_called_once()
+
+        import doctor as doctor_mod
+        with mock.patch.object(
+            doctor_mod,
+            "inspect_screenmanager_registry",
+            return_value={
+                "ok": True,
+                "supported": True,
+                "exists": True,
+                "clean": False,
+                "anomalies": ["landscape_resolution"],
+                "values": {"width": 960, "height": 540, "fullscreenMode": 3},
+            },
+        ):
+            doc_rep = run_doctor(GakuAutoToolsClient("http://127.0.0.1:1"))
+            reg_checks = [c for c in doc_rep["checks"] if c["id"] == "screenmanager_registry"]
+            self.assertEqual(len(reg_checks), 1)
+            self.assertFalse(reg_checks[0]["ok"])
+            self.assertEqual(reg_checks[0]["severity"], "warning")
 
 
 if __name__ == "__main__":

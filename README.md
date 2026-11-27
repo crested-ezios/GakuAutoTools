@@ -18,7 +18,7 @@
 4. **本地 HTTP 服务 (`HttpServer.hpp`)**：
    - 仅监听 `127.0.0.1`（默认端口 `17170`，可用 `GAKU_AUTOTOOLS_PORT` / `Configs/gaku.autotools/config.json` 覆盖，可选 `X-Gaku-Token`）。
 5. **零第三方依赖 Python 客户端 / MCP Server / M0 探针 (`python/`)**：
-   - `python/client.py`：纯标准库 HTTP 客户端（含纯 Python PNG 编码与像素差分，`numpy`/`Pillow`/`cv2` 存在时自动加速，缺包也能运行）+ `maafw`/`GDI` 2D 抓图兜底 + `gakuloader.ini` 配置切换 + 环境变量/实机状态动态路径发现（`GAKU_GAME_ROOT`、`GAKU_LOADER_ROOT`、`GAKU_LOADER_INI`、`GAKU_LOADER_LOG`、`GAKU_LAUNCHER_PATH`、`GAKU_AUTOTOOLS_CAPTURES`）。
+   - `python/client.py`：纯标准库 HTTP 客户端（含纯 Python PNG 编码与像素差分，`numpy`/`Pillow`/`cv2` 存在时自动加速，缺包也能运行）+ `maafw`/`GDI` 2D 抓图兜底 + `gakuloader.ini` 配置切换 + `stop_game`（默认先 `WM_CLOSE`/`QuitGuard` 温和退出并带 `/F` 兜底与退后清洗）/`launch_game` 启动前自动清理 Unity `Screenmanager` 横屏/畸形注册表残留 + 环境变量/实机状态动态路径发现（`GAKU_GAME_ROOT`、`GAKU_LOADER_ROOT`、`GAKU_LOADER_INI`、`GAKU_LOADER_LOG`、`GAKU_LAUNCHER_PATH`、`GAKU_AUTOTOOLS_CAPTURES`）。
    - `python/gaku_mcp_server.py`：真·零第三方依赖的标准 stdio MCP Server，通过 `/tools` 动态发现插件工具，支持 `notifications/tools/list_changed` 变更通知，截图仅返回落盘 PNG 路径。
    - `python/probe_m0.py`：M0 实机验证 CLI。
 
@@ -56,6 +56,19 @@ python python\doctor.py --json
 
 # 固定曲目、时间点、槽位采集可交接证据包（含 evidence.json、SUMMARY.md、双帧 PNG、3D 截图与诊断读数）
 python python\repro_bundle.py --name btw_t69 --motion "Beyond the way" --time 69.25 --slot 0 --delay-ms 500 --note "physics check"
+```
+
+## 动作轨迹录制、声明式 Flow 回放与 Skill 固化
+
+- `python/action_trace.py`：默认轻量环形录制变更动作（屏蔽状态/UI 高频轮询噪声）；开启 `gaku_trace(action="start")` 后自动在原始 `tap(x, y)` 前补采 `ui_snapshot` 反查文本/节点与归一化比例，并落盘 JSONL。
+- `python/flow_runner.py` / `flows/*.flow.json`：纯标准库声明式状态机回放器，支持多语言文本别名、Unity 节点路径定位、比例坐标缩放、`when` 条件跳过、`on_modals` 弹窗守护重试、`${param}` 参数注入、失败现场快照/截图捕获与 `--dry-run`。
+- `python/flow_export.py`：将录制轨迹一键去脆弱化导出为 `.flow.json` 及工作区 `.agents/skills/<name>/`（`SKILL.md` + 便携封装脚本），并暴露 `gaku_trace` / `gaku_flow_list` / `gaku_flow_run` / `gaku_flow_export` 四个 MCP 工具。
+
+```powershell
+# 列出可用流程并执行（含 --dry-run 校验）
+python python\flow_runner.py list
+python python\flow_runner.py run title_to_home
+python python\flow_runner.py run home_to_dance_room --param run_repro=true
 ```
 
 ## 接入 `hiro-gakumas-hero` 新设备层
