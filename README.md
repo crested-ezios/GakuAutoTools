@@ -1,127 +1,124 @@
-# GakuAutoTools
+<p align="center">
+  <img src="assets/logo.svg" width="104" alt="GakuAutoTools logo">
+</p>
 
-`GakuLoader` ABI v1 自动化与调试桥接插件 + 零第三方依赖 stdio MCP Server + 声明式 Flow 回放 / 证据采集工具链。
+<h1 align="center">GakuAutoTools</h1>
 
-`GakuAutoTools.dll` 自身**零业务插件硬依赖**，通过 `gakuautotools.registry/v1` 服务反向汇聚 `GakuMotion`、`ScreenshotManager`、`VideoExporter` 等业务插件能力，并对外提供本地 `127.0.0.1` HTTP + 二进制 `/frame.raw` 与动态发现 MCP 接口。
+<p align="center"><b>AI agents automate Gakuen Idolmaster behind your windows. Your mouse and focus stay yours.</b></p>
 
-```
-  [Antigravity / Claude / Codex / Cursor]          [hiro-gakumas-hero / 外部脚本]
-                   │                                           │
-        stdio MCP (python/gaku_mcp_server.py)         python/client.py / flows
-                   └─────────────────────┬─────────────────────┘
-                                         │ 127.0.0.1:17170 HTTP
-                                         │ · GET /tools, POST /call
-                                         │ · GET /ui/snapshot, POST /input/*
-                                         │ · GET /frame.raw (二进制 BGR24 帧)
-                                         ▼
-                           ┌───────────────────────────┐
-                           │     GakuAutoTools.dll     │
-                           │ · VirtualInput (线程隔离)  │
-                           │ · Il2CppUiProbe (只读UI树) │
-                           │ · PresentCapture (懒加载)  │
-                           │ · ToolRegistry (registry/v1)
-                           └─────────────▲─────────────┘
-                                         │ queryService("gakuautotools.registry/v1")
-                      ┌──────────────────┼──────────────────┐
-             [GakuMotion.dll]   [ScreenshotManager]   [VideoExporter]
-```
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-2563eb" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/MCP-server-2563eb" alt="MCP server">
+  <img src="https://img.shields.io/badge/Python-3.10%2B%20stdlib-2563eb" alt="Python 3.10+ stdlib">
+</p>
 
-## 核心能力
+<p align="center"><b>English</b> | <a href="README.zh-CN.md">简体中文</a></p>
 
-1. **进程内虚拟输入 (`src/VirtualInput.hpp`)**：
-   - 通过 `gakuloader.hooks` 仅在 **Unity 窗口线程**上按需伪装 `GetCursorPos` / `GetKeyState` / `GetAsyncKeyState`，不劫持物理鼠标、不强制抢占前台焦点。
-   - 支持 `tap`、`swipe`（末尾 `holdMs` 消惯性）、`fit_window` / `resize`（9:16 自适应工作区）与 `input_guard`。
-2. **只读 UI 树探针 (`src/Il2CppUiProbe.hpp`)**：
-   - 不与 `GakuLocalify` 抢文本 setter Hook，在 Unity 主线程按需遍历当前激活 `Canvas`，读取可见 `TMP_Text` / `Text` / `Selectable` 的文本、节点路径、可交互状态及客户端矩形坐标（SEH POD 隔离）。
-3. **插件注册中心与懒加载抓帧 (`src/ToolRegistry.hpp` / `src/PresentCapture.hpp`)**：
-   - 业务插件启动后通过 `include/GakuAutoToolsRegistry.h`（`gakuautotools.registry/v1`）注册 JSON 工具与 `inputSchema`。
-   - `/frame.raw` 已加载 `ScreenshotManager` 时委托其 `GakuAutoToolsFrameProviderV1`；未加载时懒挂载 D3D12 `IDXGISwapChain::Present` 抓帧，避免双重 Hook 冲突。
-   - `src/MainThread.hpp` 对主线程任务使用原子状态机超时取消与 `std::shared_ptr` 上下文，超时待执行任务自动跳过且不会发生悬垂引用。
-   - 注：面向普通玩家的 All-in-One 整合包不包含 `GakuAutoTools.dll`，创作者与开发者按需单独部署即可。
-4. **真·零第三方依赖 Python 客户端与 MCP Server (`python/`)**：
-   - 全部核心脚本仅依赖 Python 3.10+ 标准库（无必须安装的 `pip` 包；`numpy`/`Pillow`/`cv2` 存在时自动加速，缺失时自动走纯标准库 PNG 编码、Win32 GDI 抓图与像素差分）。
-   - 支持环境变量与实机状态动态发现路径：`GAKU_AUTOTOOLS_PORT`、`GAKU_AUTOTOOLS_TOKEN`、`GAKU_GAME_ROOT`、`GAKU_LOADER_ROOT`、`GAKU_LOADER_PLUGINS`、`GAKU_LOADER_INI`、`GAKU_LOADER_LOG`、`GAKU_LAUNCHER_PATH`、`GAKU_AUTOTOOLS_CAPTURES`。
+GakuAutoTools lets Antigravity, Claude, Codex, Cursor, or any MCP client inspect UI text, tap buttons, run declarative flows, and capture reproducible 3D/2D evidence inside *Gakuen Idolmaster* (`gakumas.exe`) running behind your active windows — without stealing your physical cursor, moving your window, or fighting `GakuLocalify` hooks.
 
----
+## Why GakuAutoTools
 
-## MCP 快速接入
+- **Your cursor and foreground window stay untouched**: `VirtualInput` isolates `GetCursorPos` / `GetKeyState` / `GetAsyncKeyState` spoofing to the Unity window thread and posts client messages directly.
+- **Reads real Unity UI trees, not blind full-screen images**: `Il2CppUiProbe` traverses active `Canvas` hierarchies on demand (`TMP_Text` / `Text` / `Selectable`) and defaults to compact deduped output, avoiding `GakuLocalify` text setter hook conflicts.
+- **Captures background frames without base64 bloat**: `/frame.raw` serves raw binary BGR24 frames (delegating to `ScreenshotManager` when loaded, or lazy-hooking D3D12 `Present` otherwise); MCP capture tools return file paths or numeric pixel diffs only.
+- **Decoupled registry architecture**: `GakuAutoTools.dll` has zero compile-time dependency on `GakuMotion`, `ScreenshotManager`, or `VideoExporter`. Plugins register JSON tools at runtime via `gakuautotools.registry/v1`, and the MCP server discovers them dynamically.
+- **True zero-dependency Python**: `client.py`, `gaku_mcp_server.py`, `doctor.py`, `repro_bundle.py`, `action_trace.py`, `flow_runner.py`, and `flow_export.py` run purely on Python 3.10+ stdlib (`numpy`, `Pillow`, and `cv2` are optional accelerators).
 
-1. 构建或部署 `GakuAutoTools.dll` 至游戏目录 `<game>/GakuLoader/plugins/`。
-2. 参考 [mcp_config.example.json](mcp_config.example.json)，将配置写入客户端 MCP 配置（如 `~/.gemini/config/mcp_config.json`）：
+## Quick start
+
+Deploy `GakuAutoTools.dll` to `<game>/GakuLoader/plugins/` (or build from source via `build.ps1`), then register the stdio MCP server in your client ([mcp_config.example.json](mcp_config.example.json)):
 
 ```json
 {
   "mcpServers": {
     "gaku-autotools": {
       "command": "python",
-      "args": [
-        "<path-to-GakuAutoTools>/python/gaku_mcp_server.py"
-      ],
-      "env": {
-        "GAKU_AUTOTOOLS_PORT": "17170",
-        "GAKU_GAME_ROOT": "<optional-path-to-gakumas-folder>"
-      }
+      "args": ["<path-to-GakuAutoTools>/python/gaku_mcp_server.py"]
     }
   }
 }
 ```
 
-### MCP 内置工具一览
+| Client | Where |
+|---|---|
+| Antigravity | `~/.gemini/config/mcp_config.json` |
+| Claude Code | `claude mcp add gaku-autotools -- python <path-to-GakuAutoTools>/python/gaku_mcp_server.py` |
+| Cursor | `~/.cursor/mcp.json` |
+| Codex | `codex mcp add gaku-autotools -- python <path-to-GakuAutoTools>/python/gaku_mcp_server.py` |
 
-| 类别 | 工具名 | 说明 |
-| :--- | :--- | :--- |
-| 生命周期与状态 | `gaku_launch_game` / `gaku_stop_game` / `gaku_status` | 启停游戏（支持 `debug`/`hiro` 配置切换、退前温和退出与 `Screenmanager` 异常注册表清理）、查询在线与窗口状态 |
-| UI 探针与交互 | `gaku_ui_snapshot` / `gaku_tap` / `gaku_tap_text` / `gaku_swipe` / `gaku_wait_for` | 默认紧凑去重 UI 快照；`tap_text` 内置不可逆危险标签拦截（`ジュエル`/`購入`/`清除全部缓存`/`删除本地数据` 等）、精确匹配、唯一性检查与前后状态校验 |
-| 窗口与视觉验收 | `gaku_fit_window` / `gaku_set_input_guard` / `gaku_capture_window` / `gaku_capture_diff` | 窗口缩放、输入保护、落盘 PNG 抓图（不返回 Base64）与纯数值双帧像素差分（保留 `frameSource`/`unityFrame`） |
-| 诊断与证据包 | `gaku_doctor` / `gaku_repro_bundle` / `gaku_log_tail` | 安装/运行时自检、Motion 一键复现证据包采集、`gakuloader.log` 尾行检索 |
-| 录制与流程回放 | `gaku_trace` / `gaku_flow_list` / `gaku_flow_run` / `gaku_flow_export` | 动作轨迹录制（原始坐标自动反查 UI 节点）、声明式 `.flow.json` 执行与去脆弱化 Skill 导出 |
-| 插件扩展发现 | `gaku_tools` / `gaku_call` / 动态 `gaku_<plugin>_*` | 通过 `/tools` 动态映射已加载插件工具并在集合变更时发送 `notifications/tools/list_changed` |
+See [docs/setup.md](docs/setup.md) for MSBuild source builds, `-Deploy` flags, environment variables, starter workspace `skills/`, and `hiro-gakumas-hero` (`HIRO_DEVICE=gaku`) integration.
 
-> 可选 Agent Skills：仓库 [`skills/`](skills/) 目录随附 `gakumas-title-to-home` 与 `gakumas-dance-room-repro` 两个可跨机复用的 Skill（封装 [`flows/`](flows/)），复制到工作区 `.agents/skills/` 即可被 Antigravity 自动发现。
+You can also ask your AI agent to configure it directly:
 
----
-
-## 构建、部署与测试
-
-```powershell
-# 编译 Release x64 DLL 并运行离线宿主测试（缺失兄弟仓库时自动跳过契约 header 校验）
-powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Target All
-
-# 部署 DLL 到游戏目录（自动探测或通过 -DeployDir / $env:GAKU_LOADER_PLUGINS 指定）
-powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Target Runtime -Deploy
-powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Target Runtime -Deploy -DeployDir "<path-to-GakuLoader>\plugins"
-
-# 运行零第三方依赖 Python 单元测试（含屏蔽 numpy/PIL/cv2 的纯标准库回归）
-python -m unittest discover -s python -p "test_*.py" -v
+```text
+Set up GakuAutoTools (https://github.com/crested-ezios/GakuAutoTools) in my MCP settings:
+clone or locate the repo, verify Python 3.10+ and run `python python/doctor.py`,
+then register a stdio MCP server named "gaku-autotools" with command "python"
+and args ["<repo-path>/python/gaku_mcp_server.py"]. Tell me once configured.
 ```
 
----
+Run `python python/doctor.py` anytime to verify paths, DLL hash, `gakuloader.ini`, live `/status`, registered plugins, and `gakuloader.log`.
 
-## 常用 CLI 工具
+## How it compares
 
-```powershell
-# 1. 跨机安装与运行时自检
-python python\doctor.py
-python python\doctor.py --json
+| | GakuAutoTools | Generic computer use | Win32 / OCR scripts |
+|---|:-:|:-:|:-:|
+| Keeps your mouse & focus free | ✅ Unity-thread isolated input | ❌ Moves pointer / steals focus | ⚠️ Often moves window or fails when occluded |
+| Works behind other windows | ✅ Direct client messages + DXGI `Present` | ❌ Needs visible foreground | ⚠️ `BitBlt` / `PrintWindow` breaks when covered |
+| Reads exact Unity text & node paths | ✅ `Il2CppUiProbe` (compact mode) | ❌ Full-screen screenshots | ⚠️ OCR guesses labels |
+| Integrates `GakuMotion` / `Screenshot` / `Video` | ✅ Dynamic `gakuautotools.registry/v1` | ❌ UI clicks only | ❌ UI clicks only |
 
-# 2. Motion 复现证据包（生成 evidence.json、SUMMARY.md、t0/t1 双帧 PNG、3D 截图与诊断读数）
-python python\repro_bundle.py --name btw_t69 --motion "Beyond the way" --time 69.25 --slot 0 --delay-ms 500 --note "physics check"
+## Usage
 
-# 3. 声明式 Flow 列表与回放
-python python\flow_runner.py list
-python python\flow_runner.py run title_to_home --dry-run
-python python\flow_runner.py run home_to_dance_room --param run_repro=true
-
-# 4. M0 实机底层探针
-python python\probe_m0.py status
-python python\probe_m0.py ui
-python python\probe_m0.py profile debug
+```console
+$ python python/doctor.py --json
+$ python python/flow_runner.py list
+$ python python/flow_runner.py run title_to_home
+$ python python/flow_runner.py run home_to_dance_room --param run_repro=true
+$ python python/repro_bundle.py --name btw_t69 --motion "Beyond the way" --time 69.25 --slot 0
 ```
 
-## 接入 `hiro-gakumas-hero`
+| Tool / CLI | What it does |
+|---|---|
+| `gaku_ui_snapshot` / `probe_m0.py ui` | Compact text/button UI tree with client coordinates and optional Unity hierarchy paths |
+| `gaku_tap_text` / `gaku_wait_for` | Semantic tapping (exact/unique/offset/post-verify) and event-driven waits (`scene`, `topScreen`, `motion_ready`) |
+| `gaku_capture_window` / `gaku_capture_diff` | Full-window PNG export + zero-image numeric pixel diffing with `frameSource` & `unityFrame` provenance |
+| `gaku_trace` / `gaku_flow_run` / `gaku_flow_export` | Record mutating actions, resolve raw `tap(x,y)` via snapshots, export de-brittled `.flow.json` / `SKILL.md` |
+| `doctor.py` / `repro_bundle.py` | Standalone installation check and shareable Motion evidence bundles (`evidence.json`, `SUMMARY.md`, frames, diagnostics) |
+| `gaku_tools` / `gaku_call` / `gaku_<plugin>_*` | Auto-mapped tools from `GakuMotion`, `ScreenshotManager`, and `VideoExporter` (`notifications/tools/list_changed`) |
 
-```powershell
-$env:HIRO_DEVICE = "gaku"
-$env:HIRO_RUNTIME = "own"
-# 跑 hiro 时注意通过 gakuloader.ini 关闭 GakuLocalify.dll 以保持日文原版画面
-```
+Full MCP schemas, HTTP endpoints, and flow DSL syntax are documented in [docs/tools.md](docs/tools.md) and [docs/flows.md](docs/flows.md).
+
+## Under your control
+
+- **Localhost only + optional token**: The plugin binds strictly to `127.0.0.1` (default port `17170`) and supports `X-Gaku-Token`.
+- **Destructive action guard**: `tap_text` and `flow_runner` block irreversible labels (`ジュエル`, `購入`, `課金`, `リタイア`, `放弃`, `清除全部缓存`, `删除本地数据`, `データ削除`, etc.) unless `allow_danger=True` is passed explicitly.
+- **Timeout-safe main-thread queue**: `MainThread.hpp` uses atomic CAS cancellation and `std::shared_ptr` contexts so timed-out requests never dangle or execute stale work later.
+- **Graceful shutdown + display cleanup**: `stop_game` attempts graceful `WM_CLOSE` / `QuitGuard` shutdown before `/F` fallback, and `launch_game` clears corrupted Unity `Screenmanager` landscape registry dimensions.
+- **Separate from player packs**: End-user All-in-One bundles keep `GakuAutoTools.dll` excluded; creators and testers opt in individually.
+
+## Plugin capabilities & boundaries
+
+| Loaded plugins | Input & UI probe | Background capture (`/frame.raw`) | 3D offscreen / Motion / Video tools |
+|---|:-:|:-:|:-:|
+| `GakuAutoTools` only | ✅ | ✅ Lazy D3D12 `Present` | Base `base.*` tools only |
+| + `ScreenshotManager` | ✅ | ✅ `GakuAutoToolsFrameProviderV1` | ✅ `screenshot.capture_3d`, `screenshot.capabilities` |
+| + `GakuMotion` | ✅ | ✅ | ✅ `motion.*`, `diag.physics`, `diag.face`, `diag.burst` |
+| + `VideoExporter` | ✅ | ✅ | ✅ `video.status`, `video.start`, `video.stop` |
+
+Known boundary: when `GakuMotion` multi-idol formation is active (`formationActive == true`, e.g., the 3-person Dance Practice Room), `motion.load` and `offset` intentionally return `Unsupported`; playback, `seek`, `speed`, `camera`, `diag.*`, and `screenshot.capture_3d` remain available.
+
+## Troubleshooting
+
+Run `python python/doctor.py` first — it never taps any UI and checks paths, `GakuAutoTools.dll` SHA-256, `gakuloader.ini`, HTTP `/tools`, and `gakuloader.log`.
+
+- **Cannot reach `127.0.0.1:17170`**: Ensure `gakumas.exe` is running with `GakuLoader` (`version.dll`) and `GakuAutoTools.dll = true` in `gakuloader.ini`.
+- **HTTP `503` waiting for Unity main thread**: Occurs briefly during heavy asset/scene loading; `wait_for` and `ui_snapshot` retry safely while timed-out native tasks are atomically cancelled.
+- **Running `hiro-gakumas-hero` (`HIRO_DEVICE=gaku`)**: Disable `GakuLocalify.dll` in `gakuloader.ini` (or `probe_m0.py profile hiro`) so Japanese UI text stays intact.
+
+See [docs/setup.md](docs/setup.md#troubleshooting) for details.
+
+## License
+
+[MIT License](LICENSE). Third-party interface notices are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
