@@ -1,0 +1,94 @@
+"""M0 live probe CLI for verifying GakuAutoTools.dll against a running gakumas process."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from client import GakuAutoToolsClient, configure_gakuloader_profile  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="GakuAutoTools M0 live probe")
+    ap.add_argument("--url", default=None, help="Plugin HTTP URL (default: http://127.0.0.1:17170)")
+    ap.add_argument("--token", default=None, help="Optional X-Gaku-Token")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status")
+    p_ui = sub.add_parser("ui")
+    p_ui.add_argument("--filter", default="")
+    p_ui.add_argument("--no-buttons", action="store_true")
+
+    p_tap = sub.add_parser("tap")
+    p_tap.add_argument("x", type=int)
+    p_tap.add_argument("y", type=int)
+    p_tap.add_argument("--hold-ms", type=int, default=60)
+    p_tap.add_argument("--activate", action="store_true")
+
+    p_sw = sub.add_parser("swipe")
+    p_sw.add_argument("x1", type=int)
+    p_sw.add_argument("y1", type=int)
+    p_sw.add_argument("x2", type=int)
+    p_sw.add_argument("y2", type=int)
+    p_sw.add_argument("--duration-ms", type=int, default=300)
+    p_sw.add_argument("--hold-ms", type=int, default=300)
+    p_sw.add_argument("--activate", action="store_true")
+
+    p_cap = sub.add_parser("capture")
+    p_cap.add_argument("--out", default="captures/m0_window.png")
+    p_cap.add_argument("--method", choices=("auto", "present", "maafw", "gdi"), default="auto")
+
+    p_fit = sub.add_parser("fit")
+    p_fit.add_argument("--width", type=int, default=0)
+    p_fit.add_argument("--height", type=int, default=0)
+
+    p_guard = sub.add_parser("guard")
+    p_guard.add_argument("state", choices=("on", "off"))
+
+    p_prof = sub.add_parser("profile")
+    p_prof.add_argument("mode", choices=("debug", "hiro"))
+    p_prof.add_argument("--ini", default=r"F:\Games\gakumas\GakuLoader\Configs\gakuloader.ini")
+
+    args = ap.parse_args(argv)
+    client = GakuAutoToolsClient(base_url=args.url, token=args.token)
+
+    if args.cmd == "status":
+        out = client.status()
+    elif args.cmd == "ui":
+        out = client.ui_snapshot(filter_text=args.filter, include_buttons=not args.no_buttons)
+    elif args.cmd == "tap":
+        out = client.tap(args.x, args.y, hold_ms=args.hold_ms, activate=args.activate)
+    elif args.cmd == "swipe":
+        out = client.swipe(
+            args.x1,
+            args.y1,
+            args.x2,
+            args.y2,
+            duration_ms=args.duration_ms,
+            hold_ms=args.hold_ms,
+            activate=args.activate,
+        )
+    elif args.cmd == "capture":
+        p = Path(args.out)
+        out = client.save_window_png(p.parent, name=p.name, method=args.method)
+    elif args.cmd == "fit":
+        out = client.resize_window(args.width, args.height) if (args.width and args.height) else client.fit_window()
+    elif args.cmd == "guard":
+        out = client.set_input_guard(args.state == "on")
+    elif args.cmd == "profile":
+        out = configure_gakuloader_profile(args.ini, args.mode)
+    else:
+        raise ValueError(args.cmd)
+
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

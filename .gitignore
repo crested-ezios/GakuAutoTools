@@ -1,0 +1,12 @@
+build/
+*.obj
+*.pdb
+*.exp
+*.lib
+*.ilk
+*.log
+.vs/
+__pycache__/
+*.pyc
+.pytest_cache/
+captures/

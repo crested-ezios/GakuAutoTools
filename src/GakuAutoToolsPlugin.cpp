@@ -1,0 +1,866 @@
+// SPDX-License-Identifier: MIT
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+// Winsock2 MUST precede windows.h / GakuPaths.hpp
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include "../include/GakuPlugin.h"
+#include "../include/GakuPluginMetadata.h"
+#include "../include/GakuPaths.hpp"
+#include "../include/GakuLifecycle.h"
+#include "../include/GakuAutoToolsRegistry.h"
+#include "Config.hpp"
+#include "HttpServer.hpp"
+#include "Il2CppUiProbe.hpp"
+#include "JsonWriter.hpp"
+#include "MainThread.hpp"
+#include "PresentCapture.hpp"
+#include "ToolRegistry.hpp"
+#include "VirtualInput.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace
+{
+    using namespace GakuAutoTools;
+
+    struct PluginState
+    {
+        GakuHostApi host{};
+        GakuLogService log{};
+        GakuRuntimeService runtime{};
+        GakuMainThreadService mainThread{};
+        GakuHookService hooks{};
+        GakuPathsV1 paths{};
+        GakuLifecycleServiceV1 lifecycle{};
+        bool hasHooks{false};
+        bool hasPaths{false};
+        bool hasLifecycle{false};
+
+        AutoToolsConfig config{};
+        VirtualInput virtualInput;
+        Il2CppUiProbe uiProbe;
+        ToolRegistry toolRegistry;
+        PresentCapture presentCapture;
+        HttpServer httpServer;
+
+        std::atomic<bool> shuttingDown{false};
+        std::atomic<bool> runtimeNotified{false};
+        std::atomic<uint64_t> ticks{0};
+        std::atomic<uint64_t> actorTicks{0};
+
+        void Log(GakuLogLevel level, const std::string& msg) const
+        {
+            if (log.write)
+                log.write(log.context, level, msg.c_str());
+        }
+    };
+
+    bool ParseJsonObjectBody(const std::string& body, GakuMotion::jsonlite::Value& out, std::string& outErr)
+    {
+        if (body.empty())
+        {
+            out.type = GakuMotion::jsonlite::Type::Object;
+            return true;
+        }
+        if (!GakuMotion::jsonlite::ParseText(body, out, outErr))
+            return false;
+        if (!out.IsObject())
+        {
+            outErr = "JSON root must be an object";
+            return false;
+        }
+        return true;
+    }
+
+    std::string MakeErr(const std::string& msg)
+    {
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", false);
+        j.KvString("error", msg);
+        j.EndObject();
+        return j.Take();
+    }
+
+    GakuStatus WriteToolResultBuffer(const std::string& json,
+                                     uint32_t responseCapacity,
+                                     char* responseJson,
+                                     uint32_t* requiredBytes) noexcept
+    {
+        const uint32_t needed = static_cast<uint32_t>(json.size() + 1u);
+        if (requiredBytes) *requiredBytes = needed;
+        if (!responseJson || responseCapacity < needed)
+            return GAKU_E_SIZE;
+        std::memcpy(responseJson, json.data(), json.size());
+        responseJson[json.size()] = '\0';
+        return GAKU_OK;
+    }
+
+    std::string BuildStatusJson(const PluginState& state)
+    {
+        int cw = 0, ch = 0;
+        const bool hasWin = state.virtualInput.GetClientSize(cw, ch);
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", true);
+        j.KvString("plugin", "gaku.autotools");
+        j.KvString("version", "0.2.0");
+        j.KvUInt("port", state.httpServer.BoundPort());
+        j.KvBool("windowFound", hasWin);
+        j.KvInt("clientWidth", cw);
+        j.KvInt("clientHeight", ch);
+        j.KvBool("runtimeReady", state.uiProbe.IsReady());
+        j.KvBool("virtualInputHooks", state.virtualInput.HooksInstalled());
+        j.KvBool("inputGuard", state.virtualInput.IsInputGuardEnabled());
+        j.KvUInt("ticks", state.ticks.load(std::memory_order_relaxed));
+        j.KvUInt("actorTicks", state.actorTicks.load(std::memory_order_relaxed));
+        j.KvUInt("toolCount", state.toolRegistry.ToolCount());
+        {
+            const std::string providerOwner = state.toolRegistry.FrameProviderOwner();
+            j.Key("frameProvider");
+            j.BeginObject();
+            j.KvBool("registered", !providerOwner.empty());
+            if (!providerOwner.empty()) j.KvString("owner", providerOwner);
+            j.EndObject();
+        }
+        {
+            j.Key("presentCapture");
+            j.BeginObject();
+            j.KvBool("hookInstalled", state.presentCapture.IsHookInstalled());
+            j.EndObject();
+        }
+        {
+            std::string gameRootUtf8, localRootUtf8, pluginsRootUtf8;
+            if (state.runtime.gameRoot) GakuPaths::ToUtf8(state.runtime.gameRoot, gameRootUtf8);
+            if (state.runtime.localRoot) GakuPaths::ToUtf8(state.runtime.localRoot, localRootUtf8);
+            if (state.runtime.pluginsRoot) GakuPaths::ToUtf8(state.runtime.pluginsRoot, pluginsRootUtf8);
+            if (!gameRootUtf8.empty() || !localRootUtf8.empty() || !pluginsRootUtf8.empty())
+            {
+                j.Key("paths");
+                j.BeginObject();
+                if (!gameRootUtf8.empty()) j.KvString("gameRoot", gameRootUtf8);
+                if (!localRootUtf8.empty()) j.KvString("localRoot", localRootUtf8);
+                if (!pluginsRootUtf8.empty()) j.KvString("pluginsRoot", pluginsRootUtf8);
+                j.EndObject();
+            }
+        }
+        j.EndObject();
+        return j.Take();
+    }
+
+    std::string ExecuteTap(PluginState& state, const GakuMotion::jsonlite::Value& body, int& outHttpStatus)
+    {
+        const auto* vx = body.Find("x");
+        const auto* vy = body.Find("y");
+        if (!vx || !vy || !vx->IsNumber() || !vy->IsNumber())
+        {
+            outHttpStatus = 400;
+            return MakeErr("Fields 'x' and 'y' are required numbers");
+        }
+
+        const int x = vx->AsInt(0);
+        const int y = vy->AsInt(0);
+        const int holdMs = body.IntPath("holdMs", 60);
+        const bool activate = body.BoolPath("activate", false);
+
+        std::string err;
+        if (!state.virtualInput.Tap(x, y, holdMs, activate, err))
+        {
+            outHttpStatus = 503;
+            return MakeErr(err);
+        }
+
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", true);
+        j.KvInt("x", x);
+        j.KvInt("y", y);
+        j.KvInt("holdMs", holdMs);
+        j.EndObject();
+        outHttpStatus = 200;
+        return j.Take();
+    }
+
+    std::string ExecuteSwipe(PluginState& state, const GakuMotion::jsonlite::Value& body, int& outHttpStatus)
+    {
+        const auto* vx1 = body.Find("x1");
+        const auto* vy1 = body.Find("y1");
+        const auto* vx2 = body.Find("x2");
+        const auto* vy2 = body.Find("y2");
+        if (!vx1 || !vy1 || !vx2 || !vy2 ||
+            !vx1->IsNumber() || !vy1->IsNumber() || !vx2->IsNumber() || !vy2->IsNumber())
+        {
+            outHttpStatus = 400;
+            return MakeErr("Fields x1, y1, x2, y2 are required numbers");
+        }
+
+        const int x1 = vx1->AsInt(0);
+        const int y1 = vy1->AsInt(0);
+        const int x2 = vx2->AsInt(0);
+        const int y2 = vy2->AsInt(0);
+        const int durationMs = body.IntPath("durationMs", 300);
+        const int holdMs = body.IntPath("holdMs", 0);
+        const int fps = body.IntPath("fps", 60);
+        const bool activate = body.BoolPath("activate", false);
+
+        std::string err;
+        if (!state.virtualInput.Swipe(x1, y1, x2, y2, durationMs, holdMs, fps, activate, err))
+        {
+            outHttpStatus = 503;
+            return MakeErr(err);
+        }
+
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", true);
+        j.KvInt("x1", x1);
+        j.KvInt("y1", y1);
+        j.KvInt("x2", x2);
+        j.KvInt("y2", y2);
+        j.KvInt("durationMs", durationMs);
+        j.KvInt("holdMs", holdMs);
+        j.EndObject();
+        outHttpStatus = 200;
+        return j.Take();
+    }
+
+    std::string ExecuteSetInputGuard(PluginState& state, const GakuMotion::jsonlite::Value& body, int& outHttpStatus)
+    {
+        const auto* ven = body.Find("enabled");
+        if (!ven || !ven->IsBool())
+        {
+            outHttpStatus = 400;
+            return MakeErr("Field 'enabled' (bool) is required");
+        }
+
+        state.virtualInput.SetInputGuard(ven->AsBool(false));
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", true);
+        j.KvBool("enabled", state.virtualInput.IsInputGuardEnabled());
+        j.EndObject();
+        outHttpStatus = 200;
+        return j.Take();
+    }
+
+    std::string ExecuteWindowResize(PluginState& state, const GakuMotion::jsonlite::Value& body,
+                                    bool forceExplicitSize, int& outHttpStatus)
+    {
+        std::pair<int, int> before{0, 0}, after{0, 0};
+        std::string err;
+        bool ok = false;
+        const int w = body.IntPath("width", 0);
+        const int h = body.IntPath("height", 0);
+        if (forceExplicitSize || (w > 0 && h > 0))
+        {
+            if (w <= 0 || h <= 0)
+            {
+                outHttpStatus = 400;
+                return MakeErr("Positive 'width' and 'height' required");
+            }
+            ok = state.virtualInput.ResizeClient(w, h, before, after, err);
+        }
+        else
+        {
+            ok = state.virtualInput.FitWindow9x16(before, after, err);
+        }
+        if (!ok)
+        {
+            outHttpStatus = 503;
+            return MakeErr(err);
+        }
+
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", true);
+        j.Key("before"); j.BeginArray(); j.Int(before.first); j.Int(before.second); j.EndArray();
+        j.Key("after"); j.BeginArray(); j.Int(after.first); j.Int(after.second); j.EndArray();
+        j.EndObject();
+        outHttpStatus = 200;
+        return j.Take();
+    }
+
+    GakuStatus InvokeBaseTool(PluginState* state,
+                              const char* argsJson,
+                              uint32_t responseCapacity,
+                              char* responseJson,
+                              uint32_t* requiredBytes,
+                              int toolKind)
+    {
+        if (!state) return GAKU_E_INVALID_ARGUMENT;
+
+        GakuMotion::jsonlite::Value args;
+        std::string parseErr;
+        if (!ParseJsonObjectBody(argsJson ? std::string(argsJson) : std::string{}, args, parseErr))
+        {
+            WriteToolResultBuffer(MakeErr(parseErr), responseCapacity, responseJson, requiredBytes);
+            return GAKU_E_INVALID_ARGUMENT;
+        }
+
+        int httpStatus = 200;
+        std::string outJson;
+        switch (toolKind)
+        {
+        case 0: // base.status
+            outJson = BuildStatusJson(*state);
+            break;
+        case 1: // base.ui_snapshot (runs on main thread via ToolRegistry)
+        {
+            if (!state->config.enableUiProbe)
+            {
+                outJson = MakeErr("UI probe disabled by configuration");
+                WriteToolResultBuffer(outJson, responseCapacity, responseJson, requiredBytes);
+                return GAKU_E_UNAVAILABLE;
+            }
+            const std::string filter = args.StringPath("filter", "");
+            const bool includeButtons = args.BoolPath("includeButtons", true);
+            int cw = 0, ch = 0;
+            state->virtualInput.GetClientSize(cw, ch);
+            const UiSnapshot snap = state->uiProbe.CaptureSnapshot(cw, ch, filter);
+            outJson = snap.ToJson(includeButtons);
+            break;
+        }
+        case 2: // base.tap
+            outJson = ExecuteTap(*state, args, httpStatus);
+            break;
+        case 3: // base.swipe
+            outJson = ExecuteSwipe(*state, args, httpStatus);
+            break;
+        case 4: // base.set_input_guard
+            outJson = ExecuteSetInputGuard(*state, args, httpStatus);
+            break;
+        case 5: // base.fit_window
+            outJson = ExecuteWindowResize(*state, args, false, httpStatus);
+            break;
+        case 6: // base.resize_window
+            outJson = ExecuteWindowResize(*state, args, true, httpStatus);
+            break;
+        default:
+            return GAKU_E_INVALID_ARGUMENT;
+        }
+
+        const GakuStatus writeSt = WriteToolResultBuffer(outJson, responseCapacity, responseJson, requiredBytes);
+        if (writeSt != GAKU_OK) return writeSt;
+        if (httpStatus == 400) return GAKU_E_INVALID_ARGUMENT;
+        if (httpStatus == 503) return GAKU_E_UNAVAILABLE;
+        return GAKU_OK;
+    }
+
+    GakuStatus ToolBaseStatus(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 0);
+    }
+    GakuStatus ToolBaseUiSnapshot(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 1);
+    }
+    GakuStatus ToolBaseTap(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 2);
+    }
+    GakuStatus ToolBaseSwipe(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 3);
+    }
+    GakuStatus ToolBaseSetInputGuard(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 4);
+    }
+    GakuStatus ToolBaseFitWindow(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 5);
+    }
+    GakuStatus ToolBaseResizeWindow(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 6);
+    }
+
+    void RegisterBaseTools(PluginState& state)
+    {
+        struct BaseToolDef
+        {
+            const char* name;
+            const char* description;
+            const char* schema;
+            uint32_t thread;
+            GakuAutoToolsInvokeFn invoke;
+        };
+        static const BaseToolDef kBaseTools[] = {
+            {
+                "base.status",
+                "Query GakuAutoTools runtime, window dimensions, virtual input hooks, and registry status.",
+                R"({"type":"object","properties":{}})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseStatus
+            },
+            {
+                "base.ui_snapshot",
+                "Capture active visible Unity UI texts and buttons on the main thread.",
+                R"({"type":"object","properties":{"filter":{"type":"string","default":""},"includeButtons":{"type":"boolean","default":true}}})",
+                GAKU_AUTOTOOLS_THREAD_MAIN,
+                &ToolBaseUiSnapshot
+            },
+            {
+                "base.tap",
+                "Send an in-process virtual cursor tap at client coordinates (x, y).",
+                R"({"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"holdMs":{"type":"integer","default":60},"activate":{"type":"boolean","default":false}},"required":["x","y"]})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseTap
+            },
+            {
+                "base.swipe",
+                "Send an in-process virtual cursor swipe from (x1, y1) to (x2, y2).",
+                R"({"type":"object","properties":{"x1":{"type":"integer"},"y1":{"type":"integer"},"x2":{"type":"integer"},"y2":{"type":"integer"},"durationMs":{"type":"integer","default":300},"holdMs":{"type":"integer","default":0},"fps":{"type":"integer","default":60},"activate":{"type":"boolean","default":false}},"required":["x1","y1","x2","y2"]})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseSwipe
+            },
+            {
+                "base.set_input_guard",
+                "Enable or disable suppression of physical VK_LBUTTON polling on the Unity thread.",
+                R"({"type":"object","properties":{"enabled":{"type":"boolean"}},"required":["enabled"]})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseSetInputGuard
+            },
+            {
+                "base.fit_window",
+                "Resize the Unity game client area in-process to fit the display work area at 9:16.",
+                R"({"type":"object","properties":{}})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseFitWindow
+            },
+            {
+                "base.resize_window",
+                "Resize the Unity game client area in-process to explicit width and height.",
+                R"({"type":"object","properties":{"width":{"type":"integer"},"height":{"type":"integer"}},"required":["width","height"]})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseResizeWindow
+            },
+        };
+
+        for (const auto& def : kBaseTools)
+        {
+            GakuAutoToolsToolDescV1 desc{};
+            desc.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+            desc.structSize = sizeof(GakuAutoToolsToolDescV1);
+            desc.ownerPluginId = "gaku.autotools";
+            desc.name = def.name;
+            desc.description = def.description;
+            desc.inputSchemaJson = def.schema;
+            desc.executionThread = def.thread;
+            desc.invoke = def.invoke;
+            desc.userData = &state;
+            state.toolRegistry.RegisterTool(&desc);
+        }
+    }
+
+    HttpResponse HandleHttp(PluginState& state, const HttpRequest& req)
+    {
+        if (req.method == "GET" && req.path == "/health")
+        {
+            int cw = 0, ch = 0;
+            const bool hasWin = state.virtualInput.GetClientSize(cw, ch);
+            Json::Builder j;
+            j.BeginObject();
+            j.KvBool("ok", !state.shuttingDown.load(std::memory_order_acquire));
+            j.KvString("plugin", "gaku.autotools");
+            j.KvString("version", "0.2.0");
+            j.KvUInt("port", state.httpServer.BoundPort());
+            j.KvBool("windowFound", hasWin);
+            j.KvInt("clientWidth", cw);
+            j.KvInt("clientHeight", ch);
+            j.KvBool("runtimeReady", state.uiProbe.IsReady());
+            j.KvBool("virtualInputHooks", state.virtualInput.HooksInstalled());
+            j.KvBool("inputGuard", state.virtualInput.IsInputGuardEnabled());
+            j.KvUInt("ticks", state.ticks.load(std::memory_order_relaxed));
+            j.EndObject();
+            return HttpResponse::Json(200, j.Take());
+        }
+
+        if (req.method == "GET" && req.path == "/status")
+        {
+            return HttpResponse::Json(200, BuildStatusJson(state));
+        }
+
+        if (req.method == "GET" && req.path == "/tools")
+        {
+            return HttpResponse::Json(200, state.toolRegistry.BuildToolsJson());
+        }
+
+        if (req.method == "POST" && req.path == "/call")
+        {
+            GakuMotion::jsonlite::Value body;
+            std::string parseErr;
+            if (!ParseJsonObjectBody(req.body, body, parseErr))
+                return HttpResponse::Json(400, MakeErr(parseErr));
+
+            const auto* nameVal = body.Find("name");
+            if (!nameVal || !nameVal->IsString() || nameVal->stringValue.empty())
+                return HttpResponse::Json(400, MakeErr("Field 'name' (non-empty string) is required"));
+
+            std::string argsJson = "{}";
+            if (const auto* argsVal = body.Find("arguments"); argsVal && !argsVal->IsNull())
+            {
+                if (!argsVal->IsObject())
+                    return HttpResponse::Json(400, MakeErr("Field 'arguments' must be a JSON object"));
+                argsJson = SerializeJsonLiteValue(*argsVal);
+            }
+
+            int httpStatus = 200;
+            std::string respJson;
+            state.toolRegistry.InvokeTool(nameVal->stringValue, argsJson, httpStatus, respJson);
+            return HttpResponse::Json(httpStatus, std::move(respJson));
+        }
+
+        if (req.method == "GET" && req.path == "/ui/snapshot")
+        {
+            if (!state.config.enableUiProbe)
+                return HttpResponse::Json(503, MakeErr("UI probe disabled by configuration"));
+
+            const std::string filter = QueryParam(req.query, "filter");
+            const std::string incBtnStr = QueryParam(req.query, "includeButtons", "1");
+            const bool includeButtons = (incBtnStr != "0" && incBtnStr != "false");
+            const int rawTimeout = std::atoi(QueryParam(req.query, "timeoutMs", "4000").c_str());
+            const uint32_t timeoutMs = static_cast<uint32_t>(std::clamp(rawTimeout > 0 ? rawTimeout : 4000, 500, 10000));
+
+            int cw = 0, ch = 0;
+            state.virtualInput.GetClientSize(cw, ch);
+
+            UiSnapshot snap;
+            std::string mtErr;
+            const bool ran = RunOnMainThread(state.mainThread, state.shuttingDown, timeoutMs, [&]() {
+                snap = state.uiProbe.CaptureSnapshot(cw, ch, filter);
+            }, mtErr);
+            if (!ran)
+                return HttpResponse::Json(503, MakeErr(mtErr));
+            return HttpResponse::Json(200, snap.ToJson(includeButtons));
+        }
+
+        if (req.method == "POST" && req.path == "/input/tap")
+        {
+            GakuMotion::jsonlite::Value body;
+            std::string parseErr;
+            if (!ParseJsonObjectBody(req.body, body, parseErr))
+                return HttpResponse::Json(400, MakeErr(parseErr));
+
+            int httpStatus = 200;
+            std::string json = ExecuteTap(state, body, httpStatus);
+            return HttpResponse::Json(httpStatus, std::move(json));
+        }
+
+        if (req.method == "POST" && req.path == "/input/swipe")
+        {
+            GakuMotion::jsonlite::Value body;
+            std::string parseErr;
+            if (!ParseJsonObjectBody(req.body, body, parseErr))
+                return HttpResponse::Json(400, MakeErr(parseErr));
+
+            int httpStatus = 200;
+            std::string json = ExecuteSwipe(state, body, httpStatus);
+            return HttpResponse::Json(httpStatus, std::move(json));
+        }
+
+        if (req.method == "POST" && req.path == "/input/guard")
+        {
+            GakuMotion::jsonlite::Value body;
+            std::string parseErr;
+            if (!ParseJsonObjectBody(req.body, body, parseErr))
+                return HttpResponse::Json(400, MakeErr(parseErr));
+
+            int httpStatus = 200;
+            std::string json = ExecuteSetInputGuard(state, body, httpStatus);
+            return HttpResponse::Json(httpStatus, std::move(json));
+        }
+
+        if (req.method == "POST" && (req.path == "/window/fit" || req.path == "/window/resize"))
+        {
+            GakuMotion::jsonlite::Value body;
+            std::string parseErr;
+            if (!ParseJsonObjectBody(req.body, body, parseErr))
+                return HttpResponse::Json(400, MakeErr(parseErr));
+
+            int httpStatus = 200;
+            std::string json = ExecuteWindowResize(state, body, req.path == "/window/resize", httpStatus);
+            return HttpResponse::Json(httpStatus, std::move(json));
+        }
+
+        if (req.method == "GET" && (req.path == "/frame.raw" || req.path == "/frame/bgr"))
+        {
+            const uint32_t reqW = static_cast<uint32_t>((std::max)(0, std::atoi(QueryParam(req.query, "width", "0").c_str())));
+            const uint32_t reqH = static_cast<uint32_t>((std::max)(0, std::atoi(QueryParam(req.query, "height", "0").c_str())));
+
+            std::vector<uint8_t> bgr;
+            uint32_t outW = 0, outH = 0;
+            uint64_t unityFrame = 0;
+            std::string source;
+            std::string err;
+
+            bool handledByProvider = false;
+            const bool providerOk = state.toolRegistry.TryCaptureFrameFromProvider(
+                reqW, reqH, bgr, outW, outH, unityFrame, source, handledByProvider, err);
+            if (handledByProvider)
+            {
+                if (!providerOk)
+                    return HttpResponse::Json(503, MakeErr(err));
+            }
+            else
+            {
+                if (!state.presentCapture.CaptureBgr24(reqW, reqH, bgr, outW, outH, unityFrame, err))
+                    return HttpResponse::Json(503, MakeErr(err));
+                source = "present";
+            }
+
+            std::string bytes(reinterpret_cast<const char*>(bgr.data()), bgr.size());
+            return HttpResponse::Binary(200, std::move(bytes), {
+                {"X-Frame-Width", std::to_string(outW)},
+                {"X-Frame-Height", std::to_string(outH)},
+                {"X-Frame-Format", "bgr24"},
+                {"X-Unity-Frame", std::to_string(unityFrame)},
+                {"X-Frame-Source", source}
+            });
+        }
+
+        return HttpResponse::Json(404, MakeErr("Unknown endpoint: " + req.method + " " + req.path));
+    }
+
+    GakuStatus Activate(const GakuHostApi* host, void** pluginState)
+    {
+        if (!host || !pluginState) return GAKU_E_INVALID_ARGUMENT;
+        if (host->abiVersion != GAKU_ABI_VERSION ||
+            host->structSize < sizeof(GakuHostApi) || !host->queryService)
+        {
+            return GAKU_E_VERSION;
+        }
+        if (!host->registerService) return GAKU_E_INVALID_ARGUMENT;
+
+        auto state = std::make_unique<PluginState>();
+        state->host = *host;
+
+        GakuStatus st = host->queryService(host->hostContext, GAKU_SERVICE_LOG,
+            GAKU_SERVICE_VERSION, sizeof(state->log), &state->log);
+        if (st != GAKU_OK) return st;
+
+        st = host->queryService(host->hostContext, GAKU_SERVICE_RUNTIME,
+            GAKU_SERVICE_VERSION, sizeof(state->runtime), &state->runtime);
+        if (st != GAKU_OK) return st;
+
+        st = host->queryService(host->hostContext, GAKU_SERVICE_MAIN_THREAD,
+            GAKU_SERVICE_VERSION, sizeof(state->mainThread), &state->mainThread);
+        if (st != GAKU_OK) return st;
+
+        st = host->queryService(host->hostContext, GAKU_SERVICE_HOOKS,
+            GAKU_SERVICE_VERSION, sizeof(state->hooks), &state->hooks);
+        state->hasHooks = (st == GAKU_OK);
+        if (!state->hasHooks && st != GAKU_E_UNAVAILABLE)
+        {
+            state->Log(GAKU_LOG_WARNING, "[GakuAutoTools] gakuloader.hooks query failed; virtual cursor hooks disabled");
+        }
+
+        if (GakuPaths::Query(host, state->paths) == GAKU_OK)
+            state->hasPaths = true;
+
+        if (host->queryService(host->hostContext, GAKU_SERVICE_LIFECYCLE,
+                GAKU_LIFECYCLE_VERSION, sizeof(state->lifecycle), &state->lifecycle) == GAKU_OK)
+            state->hasLifecycle = true;
+
+        std::filesystem::path configRoot;
+        if (state->hasPaths)
+        {
+            std::filesystem::path root;
+            if (GakuPaths::GetRoot(state->paths, GAKU_PATH_CONFIGS, root) == GAKU_OK)
+                configRoot = std::move(root);
+        }
+
+        std::string cfgNote;
+        state->config = LoadConfig(configRoot, cfgNote);
+        if (!cfgNote.empty())
+            state->Log(GAKU_LOG_WARNING, "[GakuAutoTools] " + cfgNote);
+
+        std::string inputErr;
+        if (!state->virtualInput.Initialize(state->hasHooks ? &state->hooks : nullptr,
+                state->config.enableVirtualInput && state->hasHooks, inputErr))
+        {
+            state->Log(GAKU_LOG_WARNING, "[GakuAutoTools] VirtualInput hook init skipped: " + inputErr);
+        }
+
+        PluginState* raw = state.get();
+
+        state->toolRegistry.Initialize(&state->mainThread);
+        RegisterBaseTools(*raw);
+
+        const GakuAutoToolsRegistryV1 regTable = state->toolRegistry.BuildServiceTable();
+        const GakuStatus regStatus = host->registerService(
+            host->hostContext, GAKU_SERVICE_AUTOTOOLS_REGISTRY, sizeof(regTable), &regTable);
+        if (regStatus != GAKU_OK)
+        {
+            state->Log(GAKU_LOG_ERROR, "[GakuAutoTools] Failed to register gakuautotools.registry/v1");
+            state->virtualInput.Shutdown();
+            return regStatus;
+        }
+
+        // Lazy Present capture fallback: NEVER acquires IDXGISwapChain::Present during Activate()
+        state->presentCapture.Initialize(
+            state->hasHooks ? &state->hooks : nullptr,
+            [raw]() -> HWND { return raw->virtualInput.FindUnityWindow(); });
+
+        std::string httpErr;
+        if (!state->httpServer.Start(state->config.host, state->config.port, state->config.token,
+                [raw](const HttpRequest& req) { return HandleHttp(*raw, req); }, httpErr))
+        {
+            state->Log(GAKU_LOG_ERROR, "[GakuAutoTools] HttpServer failed to start: " + httpErr);
+            state->presentCapture.Shutdown();
+            state->virtualInput.Shutdown();
+            return GAKU_E_INTERNAL;
+        }
+
+        state->Log(GAKU_LOG_INFO, "[GakuAutoTools] Activated on 127.0.0.1:" +
+            std::to_string(state->httpServer.BoundPort()));
+        *pluginState = state.release();
+        return GAKU_OK;
+    }
+
+    void OnRuntimeReady(void* pluginState)
+    {
+        auto* state = static_cast<PluginState*>(pluginState);
+        if (!state || state->shuttingDown.load(std::memory_order_acquire)) return;
+        if (state->hasLifecycle && state->lifecycle.isStopping &&
+            state->lifecycle.isStopping(state->lifecycle.context))
+            return;
+
+        state->runtimeNotified.store(true, std::memory_order_release);
+        void* gameAssembly = state->runtime.getGameAssembly ? state->runtime.getGameAssembly() : nullptr;
+        if (!gameAssembly) return;
+
+        std::string note;
+        if (state->uiProbe.Initialize(gameAssembly, note))
+            state->Log(GAKU_LOG_INFO, "[GakuAutoTools] IL2CPP UI probe ready");
+        else
+            state->Log(GAKU_LOG_WARNING, "[GakuAutoTools] IL2CPP UI probe partial/unavailable: " + note);
+    }
+
+    void OnTick(void* pluginState, float /*deltaTime*/)
+    {
+        auto* state = static_cast<PluginState*>(pluginState);
+        if (!state) return;
+
+        state->virtualInput.SetUnityThreadId(GetCurrentThreadId());
+        state->ticks.fetch_add(1, std::memory_order_relaxed);
+
+        if (!state->runtimeNotified.load(std::memory_order_acquire) && state->runtime.getGameAssembly)
+        {
+            if (void* ga = state->runtime.getGameAssembly())
+            {
+                state->runtimeNotified.store(true, std::memory_order_release);
+                std::string note;
+                state->uiProbe.Initialize(ga, note);
+            }
+        }
+    }
+
+    void OnActorTick(void* pluginState, void* activeActor, float /*deltaTime*/)
+    {
+        auto* state = static_cast<PluginState*>(pluginState);
+        if (!state || !activeActor) return;
+        state->actorTicks.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void Shutdown(void* pluginState)
+    {
+        auto* state = static_cast<PluginState*>(pluginState);
+        if (!state) return;
+
+        state->shuttingDown.store(true, std::memory_order_release);
+        state->toolRegistry.BeginShutdown();
+        state->presentCapture.BeginShutdown();
+        state->httpServer.Stop();
+        state->presentCapture.Shutdown();
+        state->virtualInput.Shutdown();
+        state->Log(GAKU_LOG_INFO, "[GakuAutoTools] Shut down cleanly.");
+        delete state;
+    }
+}
+
+extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_Query(
+    uint32_t requestedAbi, uint32_t outputSize, GakuPluginDescriptor* output)
+{
+    if (requestedAbi != GAKU_ABI_VERSION) return GAKU_E_VERSION;
+    if (!output) return GAKU_E_INVALID_ARGUMENT;
+    if (outputSize < sizeof(GakuPluginDescriptor)) return GAKU_E_SIZE;
+
+    GakuPluginDescriptor descriptor{};
+    descriptor.abiVersion = GAKU_ABI_VERSION;
+    descriptor.structSize = sizeof(GakuPluginDescriptor);
+    descriptor.id = "gaku.autotools";
+    descriptor.name = "GakuAutoTools";
+    descriptor.version = "0.2.0";
+    descriptor.activate = Activate;
+    descriptor.onRuntimeReady = OnRuntimeReady;
+    descriptor.onTick = OnTick;
+    descriptor.onActorTick = OnActorTick;
+    descriptor.shutdown = Shutdown;
+    *output = descriptor;
+    return GAKU_OK;
+}
+
+extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_QueryMetadata(
+    uint32_t requestedAbi, uint32_t outputSize, GakuPluginMetadataV1* output)
+{
+    if (requestedAbi != GAKU_METADATA_ABI_VERSION) return GAKU_E_VERSION;
+    if (!output) return GAKU_E_INVALID_ARGUMENT;
+    if (outputSize < sizeof(GakuPluginMetadataV1)) return GAKU_E_SIZE;
+
+    static const GakuPluginLocalizedTextV1 kLocalizedSummaries[] = {
+        {"en", "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader."},
+        {"zh-Hans", "适用于 GakuLoader 的只读 UI 探测、虚拟输入与 HTTP/MCP 自动化桥接插件。"},
+        {"zh-Hant", "適用於 GakuLoader 的唯讀 UI 探測、虛擬輸入與 HTTP/MCP 自動化橋接外掛。"},
+        {"ja", "GakuLoader 向けの読み取り専用 UI プローブ、仮想入力、HTTP/MCP 自動化ブリッジプラグイン。"},
+    };
+
+    const GakuPluginMetadataV1 metadata{
+        GAKU_METADATA_ABI_VERSION,
+        sizeof(GakuPluginMetadataV1),
+        "GakuAutoTools Contributors",
+        0u,
+        0u,
+        nullptr,
+        "",
+        "stable",
+        "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader.",
+        static_cast<uint32_t>(std::size(kLocalizedSummaries)),
+        0u,
+        kLocalizedSummaries,
+        nullptr,
+        nullptr,
+        nullptr,
+        "MIT",
+        "1.1.0",
+        0u,
+        0u,
+        nullptr,
+        0u,
+        0u,
+        nullptr,
+    };
+    *output = metadata;
+    return GAKU_OK;
+}
+
+// Test helper exports? Keep DLL surface clean: test suite tests GakuAutoTools.dll
+// via GakuPlugin_Query + GakuAutoToolsRegistryV1 + HTTP, and unit-tests headers directly.

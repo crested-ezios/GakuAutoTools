@@ -1,0 +1,893 @@
+// SPDX-License-Identifier: MIT
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include "../include/GakuPlugin.h"
+#include "../include/GakuPluginMetadata.h"
+#include "../include/GakuPaths.h"
+#include "../include/GakuAutoToolsRegistry.h"
+#include "../src/JsonWriter.hpp"
+#include "../src/PresentCapture.hpp"
+#include "../src/ToolRegistry.hpp"
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+    struct HookSlot
+    {
+        void* target{nullptr};
+        void* detour{nullptr};
+        void* original{nullptr};
+    };
+
+    struct RecordedMsg
+    {
+        UINT msg{0};
+        int x{0};
+        int y{0};
+        POINT spoofedCursor{};
+        SHORT keyState{0};
+        SHORT asyncKeyState{0};
+    };
+
+    struct MockHostState
+    {
+        std::mutex logMutex;
+        std::vector<std::string> logs;
+
+        std::mutex hookMutex;
+        std::vector<HookSlot> hooks;
+        void* detourGetCursorPos{nullptr};
+        void* detourGetKeyState{nullptr};
+        void* detourGetAsyncKeyState{nullptr};
+
+        std::mutex mtMutex;
+        std::deque<std::pair<GakuTaskFn, void*>> mainThreadQueue;
+        std::atomic<DWORD> unityThreadId{0};
+        std::atomic<HWND> unityHwnd{nullptr};
+
+        std::mutex msgMutex;
+        std::vector<RecordedMsg> messages;
+
+        std::mutex regMutex;
+        bool hasRegistry{false};
+        GakuAutoToolsRegistryV1 registry{};
+
+        std::atomic<int> providerCalls{0};
+        std::atomic<uint32_t> providerReqW{0};
+        std::atomic<uint32_t> providerReqH{0};
+        std::string lastMotionLoaded;
+    };
+
+    MockHostState g_mock;
+
+    void MockLogWrite(void*, GakuLogLevel, const char* msg)
+    {
+        if (!msg) return;
+        std::lock_guard<std::mutex> lock(g_mock.logMutex);
+        g_mock.logs.emplace_back(msg);
+    }
+
+    void* MockGetGameAssembly() { return nullptr; }
+
+    GakuStatus MockMainThreadEnqueue(void*, GakuTaskFn cb, void* userData)
+    {
+        if (!cb) return GAKU_E_INVALID_ARGUMENT;
+        std::lock_guard<std::mutex> lock(g_mock.mtMutex);
+        g_mock.mainThreadQueue.emplace_back(cb, userData);
+        return GAKU_OK;
+    }
+
+    uint32_t MockIsMainThread(void*)
+    {
+        const DWORD tid = g_mock.unityThreadId.load(std::memory_order_acquire);
+        return (tid != 0 && GetCurrentThreadId() == tid) ? 1u : 0u;
+    }
+
+    BOOL WINAPI MockOrigGetCursorPos(LPPOINT pt)
+    {
+        if (!pt) return FALSE;
+        pt->x = 999;
+        pt->y = 888;
+        return TRUE;
+    }
+
+    SHORT WINAPI MockOrigGetKeyState(int) { return 0; }
+    SHORT WINAPI MockOrigGetAsyncKeyState(int) { return 0; }
+    HRESULT STDMETHODCALLTYPE MockOrigPresent(IDXGISwapChain*, UINT, UINT) { return S_OK; }
+
+    GakuStatus MockHookAcquire(void*, void* target, void* detour, void** original)
+    {
+        if (!target || !detour || !original) return GAKU_E_INVALID_ARGUMENT;
+        std::lock_guard<std::mutex> lock(g_mock.hookMutex);
+        for (const auto& h : g_mock.hooks)
+        {
+            if (h.target == target) return GAKU_E_CONFLICT;
+        }
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        void* orig = reinterpret_cast<void*>(&MockOrigPresent);
+        if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetCursorPos")))
+        {
+            g_mock.detourGetCursorPos = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetCursorPos);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetKeyState")))
+        {
+            g_mock.detourGetKeyState = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetKeyState);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "GetAsyncKeyState")))
+        {
+            g_mock.detourGetAsyncKeyState = detour;
+            orig = reinterpret_cast<void*>(&MockOrigGetAsyncKeyState);
+        }
+        *original = orig;
+        g_mock.hooks.push_back({target, detour, orig});
+        return GAKU_OK;
+    }
+
+    GakuStatus MockHookRelease(void*, void* target)
+    {
+        std::lock_guard<std::mutex> lock(g_mock.hookMutex);
+        for (auto it = g_mock.hooks.begin(); it != g_mock.hooks.end(); ++it)
+        {
+            if (it->target == target)
+            {
+                g_mock.hooks.erase(it);
+                return GAKU_OK;
+            }
+        }
+        return GAKU_E_UNAVAILABLE;
+    }
+
+    GakuStatus MockHookAcquireBatch(void* ctx, uint32_t count, const GakuHookRequest* reqs)
+    {
+        if (!reqs || count == 0 || count > 256) return GAKU_E_INVALID_ARGUMENT;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const GakuStatus st = MockHookAcquire(ctx, reqs[i].target, reqs[i].detour, reqs[i].original);
+            if (st != GAKU_OK) return st;
+        }
+        return GAKU_OK;
+    }
+
+    GakuStatus MockQueryService(void*, const char* name, uint32_t version, uint32_t outSize, void* output)
+    {
+        if (!name || !output) return GAKU_E_INVALID_ARGUMENT;
+        if (std::strcmp(name, GAKU_SERVICE_LOG) == 0 && version == GAKU_SERVICE_VERSION && outSize >= sizeof(GakuLogService))
+        {
+            auto* t = static_cast<GakuLogService*>(output);
+            t->abiVersion = GAKU_SERVICE_VERSION;
+            t->structSize = sizeof(*t);
+            t->context = &g_mock;
+            t->write = MockLogWrite;
+            return GAKU_OK;
+        }
+        if (std::strcmp(name, GAKU_SERVICE_RUNTIME) == 0 && version == GAKU_SERVICE_VERSION && outSize >= sizeof(GakuRuntimeService))
+        {
+            auto* t = static_cast<GakuRuntimeService*>(output);
+            t->abiVersion = GAKU_SERVICE_VERSION;
+            t->structSize = sizeof(*t);
+            t->gameRoot = L"C:\\mock";
+            t->localRoot = L"C:\\mock\\local";
+            t->pluginsRoot = L"C:\\mock\\plugins";
+            t->getGameAssembly = MockGetGameAssembly;
+            return GAKU_OK;
+        }
+        if (std::strcmp(name, GAKU_SERVICE_MAIN_THREAD) == 0 && version == GAKU_SERVICE_VERSION && outSize >= sizeof(GakuMainThreadService))
+        {
+            auto* t = static_cast<GakuMainThreadService*>(output);
+            t->abiVersion = GAKU_SERVICE_VERSION;
+            t->structSize = sizeof(*t);
+            t->context = &g_mock;
+            t->enqueue = MockMainThreadEnqueue;
+            t->isMainThread = MockIsMainThread;
+            return GAKU_OK;
+        }
+        if (std::strcmp(name, GAKU_SERVICE_HOOKS) == 0 && version == GAKU_SERVICE_VERSION && outSize >= sizeof(GakuHookService))
+        {
+            auto* t = static_cast<GakuHookService*>(output);
+            t->abiVersion = GAKU_SERVICE_VERSION;
+            t->structSize = sizeof(*t);
+            t->context = &g_mock;
+            t->acquire = MockHookAcquire;
+            t->release = MockHookRelease;
+            t->acquireBatch = MockHookAcquireBatch;
+            return GAKU_OK;
+        }
+        if (std::strcmp(name, GAKU_SERVICE_AUTOTOOLS_REGISTRY) == 0 &&
+            version == GAKU_AUTOTOOLS_REGISTRY_VERSION &&
+            outSize >= sizeof(GakuAutoToolsRegistryV1))
+        {
+            std::lock_guard<std::mutex> lock(g_mock.regMutex);
+            if (!g_mock.hasRegistry) return GAKU_E_UNAVAILABLE;
+            *static_cast<GakuAutoToolsRegistryV1*>(output) = g_mock.registry;
+            return GAKU_OK;
+        }
+        return GAKU_E_UNAVAILABLE;
+    }
+
+    GakuStatus MockRegisterService(void*, const char* name, uint32_t tableSize, const void* table)
+    {
+        if (!name || !table) return GAKU_E_INVALID_ARGUMENT;
+        if (std::strcmp(name, GAKU_SERVICE_AUTOTOOLS_REGISTRY) == 0)
+        {
+            if (tableSize < sizeof(GakuAutoToolsRegistryV1)) return GAKU_E_SIZE;
+            std::lock_guard<std::mutex> lock(g_mock.regMutex);
+            g_mock.registry = *static_cast<const GakuAutoToolsRegistryV1*>(table);
+            g_mock.hasRegistry = true;
+            return GAKU_OK;
+        }
+        return GAKU_E_UNAVAILABLE;
+    }
+
+    LRESULT CALLBACK UnityTestWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+    {
+        if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)
+        {
+            RecordedMsg rec{};
+            rec.msg = msg;
+            rec.x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+            rec.y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+
+            if (g_mock.detourGetCursorPos)
+            {
+                auto fn = reinterpret_cast<BOOL(WINAPI*)(LPPOINT)>(g_mock.detourGetCursorPos);
+                fn(&rec.spoofedCursor);
+            }
+            if (g_mock.detourGetKeyState)
+            {
+                auto fn = reinterpret_cast<SHORT(WINAPI*)(int)>(g_mock.detourGetKeyState);
+                rec.keyState = fn(VK_LBUTTON);
+            }
+            if (g_mock.detourGetAsyncKeyState)
+            {
+                auto fn = reinterpret_cast<SHORT(WINAPI*)(int)>(g_mock.detourGetAsyncKeyState);
+                rec.asyncKeyState = fn(VK_LBUTTON);
+            }
+            std::lock_guard<std::mutex> lock(g_mock.msgMutex);
+            g_mock.messages.push_back(rec);
+        }
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+
+    struct HttpClientResult
+    {
+        int statusCode{0};
+        std::string headers;
+        std::string body;
+    };
+
+    HttpClientResult HttpCall(uint16_t port, const std::string& method, const std::string& path,
+                              const std::string& body = "", const std::string& token = "")
+    {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(s != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        const int cr = connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+        assert(cr == 0);
+
+        std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+        if (!token.empty()) req += "X-Gaku-Token: " + token + "\r\n";
+        if (!body.empty()) req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+        req += "\r\n" + body;
+
+        const int sr = send(s, req.data(), static_cast<int>(req.size()), 0);
+        assert(sr == static_cast<int>(req.size()));
+
+        std::string raw;
+        char buf[4096];
+        for (;;)
+        {
+            const int n = recv(s, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            raw.append(buf, static_cast<size_t>(n));
+        }
+        closesocket(s);
+
+        const size_t split = raw.find("\r\n\r\n");
+        assert(split != std::string::npos);
+        HttpClientResult res;
+        res.headers = raw.substr(0, split);
+        res.body = raw.substr(split + 4);
+        const size_t sp1 = res.headers.find(' ');
+        assert(sp1 != std::string::npos);
+        res.statusCode = std::atoi(res.headers.c_str() + sp1 + 1);
+        return res;
+    }
+
+    // ---- Mock tool callbacks ----
+    GakuStatus MockToolEcho(void*, const char* argsJson, uint32_t cap, char* out, uint32_t* req)
+    {
+        std::string resp = std::string(R"({"ok":true,"args":)") + (argsJson ? argsJson : "{}") + "}";
+        const uint32_t needed = static_cast<uint32_t>(resp.size() + 1u);
+        if (req) *req = needed;
+        if (!out || cap < needed) return GAKU_E_SIZE;
+        std::memcpy(out, resp.data(), resp.size() + 1u);
+        return GAKU_OK;
+    }
+
+    GakuStatus MockToolLarge40KB(void*, const char*, uint32_t cap, char* out, uint32_t* req)
+    {
+        std::string big(40u * 1024u, 'A');
+        std::string resp = R"({"ok":true,"blob":")" + big + R"("})";
+        const uint32_t needed = static_cast<uint32_t>(resp.size() + 1u);
+        if (req) *req = needed;
+        if (!out || cap < needed) return GAKU_E_SIZE;
+        std::memcpy(out, resp.data(), resp.size() + 1u);
+        return GAKU_OK;
+    }
+
+    GakuStatus MockToolMainThreadCheck(void*, const char*, uint32_t cap, char* out, uint32_t* req)
+    {
+        const bool isMt = (MockIsMainThread(nullptr) != 0);
+        std::string resp = isMt ? R"({"ok":true,"onMainThread":true})" : R"({"ok":false,"onMainThread":false})";
+        const uint32_t needed = static_cast<uint32_t>(resp.size() + 1u);
+        if (req) *req = needed;
+        if (!out || cap < needed) return GAKU_E_SIZE;
+        std::memcpy(out, resp.data(), resp.size() + 1u);
+        return GAKU_OK;
+    }
+
+    GakuStatus MockToolMotionLoad(void*, const char* argsJson, uint32_t cap, char* out, uint32_t* req)
+    {
+        GakuMotion::jsonlite::Value v;
+        std::string err;
+        if (!GakuMotion::jsonlite::ParseText(argsJson ? argsJson : "{}", v, err))
+            return GAKU_E_INVALID_ARGUMENT;
+        g_mock.lastMotionLoaded = v.StringPath("motionKey", "");
+        std::string resp = R"({"ok":true,"loaded":")" + g_mock.lastMotionLoaded + R"("})";
+        const uint32_t needed = static_cast<uint32_t>(resp.size() + 1u);
+        if (req) *req = needed;
+        if (!out || cap < needed) return GAKU_E_SIZE;
+        std::memcpy(out, resp.data(), resp.size() + 1u);
+        return GAKU_OK;
+    }
+
+    GakuStatus MockCaptureBgr24Provider(void*,
+                                        uint32_t reqW, uint32_t reqH,
+                                        uint32_t* outW, uint32_t* outH,
+                                        uint64_t* outUnityFrame,
+                                        void* outPixels, size_t capacity,
+                                        size_t* requiredBytes,
+                                        char* errBuf, size_t errCapacity)
+    {
+        g_mock.providerCalls.fetch_add(1, std::memory_order_relaxed);
+        g_mock.providerReqW.store(reqW, std::memory_order_relaxed);
+        g_mock.providerReqH.store(reqH, std::memory_order_relaxed);
+
+        const uint32_t w = reqW > 0 ? reqW : 4u;
+        const uint32_t h = reqH > 0 ? reqH : 2u;
+        const size_t needed = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+        if (requiredBytes) *requiredBytes = needed;
+        if (outW) *outW = w;
+        if (outH) *outH = h;
+        if (outUnityFrame) *outUnityFrame = 99u;
+
+        if (!outPixels || capacity < needed)
+        {
+            if (errBuf && errCapacity > 0)
+                std::snprintf(errBuf, errCapacity, "buffer too small");
+            return GAKU_E_SIZE;
+        }
+
+        auto* dst = static_cast<uint8_t*>(outPixels);
+        for (uint32_t y = 0; y < h; ++y)
+        {
+            for (uint32_t x = 0; x < w; ++x)
+            {
+                const size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
+                dst[idx + 0] = static_cast<uint8_t>(10 + x);
+                dst[idx + 1] = static_cast<uint8_t>(20 + y);
+                dst[idx + 2] = 30;
+            }
+        }
+        return GAKU_OK;
+    }
+
+    void TestToolRegistryDirect()
+    {
+        GakuAutoTools::ToolRegistry reg;
+        GakuMainThreadService mt{};
+        MockQueryService(&g_mock, GAKU_SERVICE_MAIN_THREAD, GAKU_SERVICE_VERSION, sizeof(mt), &mt);
+        reg.Initialize(&mt);
+        const GakuAutoToolsRegistryV1 tbl = reg.BuildServiceTable();
+        assert(tbl.abiVersion == GAKU_AUTOTOOLS_REGISTRY_VERSION);
+        assert(tbl.structSize == sizeof(GakuAutoToolsRegistryV1));
+
+        // Validation errors
+        GakuAutoToolsToolDescV1 bad{};
+        bad.abiVersion = 99u;
+        bad.structSize = sizeof(bad);
+        assert(tbl.registerTool(tbl.context, &bad) == GAKU_E_VERSION);
+
+        bad.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+        bad.structSize = 8u;
+        assert(tbl.registerTool(tbl.context, &bad) == GAKU_E_SIZE);
+
+        bad.structSize = sizeof(bad);
+        assert(tbl.registerTool(tbl.context, &bad) == GAKU_E_INVALID_ARGUMENT);
+
+        // Valid tool registration + conflict check
+        GakuAutoToolsToolDescV1 d1{};
+        d1.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+        d1.structSize = sizeof(d1);
+        d1.ownerPluginId = "pluginA";
+        d1.name = "a.echo";
+        d1.description = "Echo args";
+        d1.inputSchemaJson = R"({"type":"object","properties":{"x":{"type":"integer"}}})";
+        d1.executionThread = GAKU_AUTOTOOLS_THREAD_ANY;
+        d1.invoke = &MockToolEcho;
+        assert(tbl.registerTool(tbl.context, &d1) == GAKU_OK);
+
+        GakuAutoToolsToolDescV1 conflict = d1;
+        conflict.ownerPluginId = "pluginB";
+        assert(tbl.registerTool(tbl.context, &conflict) == GAKU_E_CONFLICT);
+
+        // Same owner update succeeds
+        d1.description = "Echo updated";
+        assert(tbl.registerTool(tbl.context, &d1) == GAKU_OK);
+
+        // GAKU_E_SIZE retry (>16KB response)
+        GakuAutoToolsToolDescV1 bigDesc{};
+        bigDesc.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+        bigDesc.structSize = sizeof(bigDesc);
+        bigDesc.ownerPluginId = "pluginA";
+        bigDesc.name = "a.big";
+        bigDesc.description = "40KB payload";
+        bigDesc.executionThread = GAKU_AUTOTOOLS_THREAD_ANY;
+        bigDesc.invoke = &MockToolLarge40KB;
+        assert(tbl.registerTool(tbl.context, &bigDesc) == GAKU_OK);
+
+        int httpStatus = 0;
+        std::string resp;
+        assert(reg.InvokeTool("a.big", "{}", httpStatus, resp));
+        assert(httpStatus == 200);
+        assert(resp.size() > 40u * 1024u);
+
+        // Frame provider registration + conflict + GAKU_E_SIZE retry + unregisterOwner
+        GakuAutoToolsFrameProviderV1 fp{};
+        fp.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+        fp.structSize = sizeof(fp);
+        fp.ownerPluginId = "screenshotmanager";
+        fp.captureBgr24 = &MockCaptureBgr24Provider;
+        assert(tbl.registerFrameProvider(tbl.context, &fp) == GAKU_OK);
+        assert(reg.HasFrameProvider());
+
+        GakuAutoToolsFrameProviderV1 fpConflict = fp;
+        fpConflict.ownerPluginId = "other";
+        assert(tbl.registerFrameProvider(tbl.context, &fpConflict) == GAKU_E_CONFLICT);
+
+        std::vector<uint8_t> bgr;
+        uint32_t fw = 0, fh = 0;
+        uint64_t uf = 0;
+        std::string owner, err;
+        bool handled = false;
+        assert(reg.TryCaptureFrameFromProvider(4, 2, bgr, fw, fh, uf, owner, handled, err));
+        assert(handled && owner == "screenshotmanager" && fw == 4 && fh == 2 && uf == 99);
+        assert(bgr.size() == 24u && bgr[0] == 10 && bgr[1] == 20 && bgr[2] == 30);
+
+        assert(tbl.unregisterOwner(tbl.context, "pluginA") == GAKU_OK);
+        assert(reg.ToolCount() == 0);
+        assert(reg.HasFrameProvider()); // belongs to screenshotmanager
+        assert(tbl.unregisterFrameProvider(tbl.context, "screenshotmanager") == GAKU_OK);
+        assert(!reg.HasFrameProvider());
+
+        std::printf("[PASS] ToolRegistry ABI, GAKU_E_SIZE retry, conflicts & owner cleanup\n");
+    }
+
+    void TestPresentCapturePixelsAndResize()
+    {
+        GakuAutoTools::PresentCapture pc;
+        assert(!pc.IsHookInstalled());
+
+        // 1. Unpack RGBA8 (4x2) -> BGR24
+        const uint32_t w = 4, h = 2;
+        std::vector<uint8_t> rgba(w * h * 4u);
+        for (uint32_t y = 0; y < h; ++y)
+        {
+            for (uint32_t x = 0; x < w; ++x)
+            {
+                const size_t i = (static_cast<size_t>(y) * w + x) * 4u;
+                rgba[i + 0] = 200; // R
+                rgba[i + 1] = 100; // G
+                rgba[i + 2] = 50;  // B
+                rgba[i + 3] = 255; // A
+            }
+        }
+        std::vector<uint8_t> bgr;
+        assert(GakuAutoTools::PresentCapture::UnpackDxgiToBgr24(
+            DXGI_FORMAT_R8G8B8A8_UNORM, w, h, rgba.data(), w * 4u, bgr));
+        assert(bgr.size() == w * h * 3u);
+        assert(bgr[0] == 50 && bgr[1] == 100 && bgr[2] == 200);
+
+        // 2. Box downscale (4x2 -> 2x1) via ArmForTest + SimulatePresentForTest
+        pc.ArmForTest(2, 1);
+        assert(pc.SimulatePresentForTest(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, rgba.data(), w * 4u, 55u));
+        std::vector<uint8_t> resized;
+        uint32_t rw = 0, rh = 0;
+        uint64_t uf = 0;
+        std::string err;
+        assert(pc.ConsumeTestResult(resized, rw, rh, uf, err));
+        assert(rw == 2 && rh == 1 && uf == 55u && resized.size() == 6u);
+        assert(resized[0] == 50 && resized[1] == 100 && resized[2] == 200);
+
+        // 3. R10G10B10A2 unpack check
+        std::vector<uint32_t> rgb10(2, (1023u << 0) | (511u << 10) | (0u << 20) | (3u << 30));
+        assert(GakuAutoTools::PresentCapture::UnpackDxgiToBgr24(
+            DXGI_FORMAT_R10G10B10A2_UNORM, 2, 1,
+            reinterpret_cast<const uint8_t*>(rgb10.data()), 8u, bgr));
+        assert(bgr[0] == 0 && bgr[1] >= 127 && bgr[1] <= 128 && bgr[2] == 255);
+
+        std::printf("[PASS] PresentCapture pixel unpacking & resize\n");
+    }
+}
+
+int main()
+{
+    WSADATA wsa{};
+    assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+
+    TestToolRegistryDirect();
+    TestPresentCapturePixelsAndResize();
+
+    const uint16_t testPort = 17199;
+    SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_PORT", L"17199");
+    SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_TOKEN", L"secret-test-token");
+
+    const std::wstring dllPath = L"build\\native\\GakuAutoTools.dll";
+    HMODULE mod = LoadLibraryW(dllPath.c_str());
+    if (!mod) mod = LoadLibraryW(L"GakuAutoTools.dll");
+    assert(mod != nullptr);
+
+    auto queryFn = reinterpret_cast<FnGakuPlugin_Query>(GetProcAddress(mod, "GakuPlugin_Query"));
+    assert(queryFn != nullptr);
+
+    // ABI negotiation error path checks
+    GakuPluginDescriptor desc{};
+    assert(queryFn(999u, sizeof(desc), &desc) == GAKU_E_VERSION);
+    assert(queryFn(GAKU_ABI_VERSION, sizeof(desc), nullptr) == GAKU_E_INVALID_ARGUMENT);
+    assert(queryFn(GAKU_ABI_VERSION, 8u, &desc) == GAKU_E_SIZE);
+    assert(queryFn(GAKU_ABI_VERSION, sizeof(desc), &desc) == GAKU_OK);
+    assert(std::strcmp(desc.id, "gaku.autotools") == 0);
+    assert(desc.activate != nullptr && desc.onTick != nullptr && desc.shutdown != nullptr);
+    std::printf("[PASS] GakuPlugin_Query ABI v1 validation\n");
+
+    auto queryMetaFn = reinterpret_cast<FnGakuPlugin_QueryMetadata>(
+        GetProcAddress(mod, "GakuPlugin_QueryMetadata"));
+    assert(queryMetaFn != nullptr);
+
+    GakuPluginMetadataV1 meta{};
+    assert(queryMetaFn(999u, sizeof(meta), &meta) == GAKU_E_VERSION);
+    assert(queryMetaFn(GAKU_METADATA_ABI_VERSION, sizeof(meta), nullptr) == GAKU_E_INVALID_ARGUMENT);
+    assert(queryMetaFn(GAKU_METADATA_ABI_VERSION, 8u, &meta) == GAKU_E_SIZE);
+    assert(queryMetaFn(GAKU_METADATA_ABI_VERSION, sizeof(meta), &meta) == GAKU_OK);
+    assert(meta.abiVersion == GAKU_METADATA_ABI_VERSION);
+    assert(meta.structSize == sizeof(GakuPluginMetadataV1));
+    assert(meta.originalAuthor && std::strcmp(meta.originalAuthor, "GakuAutoTools Contributors") == 0);
+    assert(meta.localizedSummaryCount == 4 && meta.localizedSummaries != nullptr);
+    assert(meta.dependencyCount == 0 && meta.dependencies == nullptr);
+    std::printf("[PASS] GakuPlugin_QueryMetadata ABI v1 (decoupled, 0 dependencies)\n");
+
+    // Start synthetic Unity window + main-thread message loop
+    std::atomic<bool> windowReady{false};
+    std::atomic<bool> stopWindow{false};
+    std::thread unityThread([&]() {
+        g_mock.unityThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = UnityTestWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"UnityWndClass";
+        RegisterClassExW(&wc);
+
+        HWND hwnd = CreateWindowExW(0, L"UnityWndClass", L"gakumas", WS_OVERLAPPEDWINDOW,
+            100, 120, 560, 1000, nullptr, nullptr, wc.hInstance, nullptr);
+        assert(hwnd != nullptr);
+        g_mock.unityHwnd.store(hwnd, std::memory_order_release);
+        windowReady.store(true, std::memory_order_release);
+
+        MSG msg{};
+        while (!stopWindow.load(std::memory_order_acquire))
+        {
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (desc.onTick)
+            {
+                for (;;)
+                {
+                    std::pair<GakuTaskFn, void*> task{nullptr, nullptr};
+                    {
+                        std::lock_guard<std::mutex> lock(g_mock.mtMutex);
+                        if (g_mock.mainThreadQueue.empty()) break;
+                        task = g_mock.mainThreadQueue.front();
+                        g_mock.mainThreadQueue.pop_front();
+                    }
+                    task.first(task.second);
+                }
+            }
+            Sleep(5);
+        }
+        DestroyWindow(hwnd);
+        UnregisterClassW(L"UnityWndClass", wc.hInstance);
+    });
+
+    while (!windowReady.load(std::memory_order_acquire)) Sleep(5);
+
+    void* pluginState = nullptr;
+    GakuHostApi hostApi{GAKU_ABI_VERSION, sizeof(GakuHostApi), &g_mock, MockQueryService, MockRegisterService};
+    assert(desc.activate(&hostApi, &pluginState) == GAKU_OK);
+    assert(pluginState != nullptr);
+    assert(g_mock.hasRegistry);
+
+    // Ensure onTick runs on Unity thread via queued task
+    {
+        struct TickBridge { void (*onTick)(void*, float); void* state; std::atomic<bool> done{false}; } tb{desc.onTick, pluginState};
+        MockMainThreadEnqueue(&g_mock, [](void* p) {
+            auto* b = static_cast<TickBridge*>(p);
+            b->onTick(b->state, 0.016f);
+            b->done.store(true, std::memory_order_release);
+        }, &tb);
+        while (!tb.done.load(std::memory_order_acquire)) Sleep(5);
+    }
+
+    if (desc.onRuntimeReady) desc.onRuntimeReady(pluginState);
+
+    // IMPORTANT: Neither Activate() nor OnRuntimeReady() may acquire Present hook eagerly!
+    {
+        std::lock_guard<std::mutex> lock(g_mock.hookMutex);
+        assert(g_mock.hooks.size() == 3); // Only GetCursorPos, GetKeyState, GetAsyncKeyState
+    }
+
+    // 1. Auth guard check
+    auto unauth = HttpCall(testPort, "GET", "/health");
+    assert(unauth.statusCode == 401);
+
+    // 2. /health and /status
+    auto health = HttpCall(testPort, "GET", "/health", "", "secret-test-token");
+    assert(health.statusCode == 200);
+    assert(health.body.find("\"windowFound\":true") != std::string::npos);
+    assert(health.body.find("\"virtualInputHooks\":true") != std::string::npos);
+
+    auto status = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
+    assert(status.statusCode == 200);
+    assert(status.body.find("\"toolCount\":7") != std::string::npos);
+    assert(status.body.find("\"hookInstalled\":false") != std::string::npos);
+    std::printf("[PASS] HTTP /health, /status, auth & zero eager Present hook\n");
+
+    // 3. GET /tools lists the 7 base.* tools
+    auto tools0 = HttpCall(testPort, "GET", "/tools", "", "secret-test-token");
+    assert(tools0.statusCode == 200);
+    assert(tools0.body.find("\"base.status\"") != std::string::npos);
+    assert(tools0.body.find("\"base.ui_snapshot\"") != std::string::npos);
+    assert(tools0.body.find("\"base.tap\"") != std::string::npos);
+    assert(tools0.body.find("\"base.swipe\"") != std::string::npos);
+    assert(tools0.body.find("\"base.set_input_guard\"") != std::string::npos);
+    assert(tools0.body.find("\"base.fit_window\"") != std::string::npos);
+    assert(tools0.body.find("\"base.resize_window\"") != std::string::npos);
+    assert(tools0.body.find("\"executionThread\":\"main\"") != std::string::npos);
+
+    // 4. Register dynamic plugin tools + test POST /call (main-thread + >16KB retry + base.tap)
+    {
+        GakuAutoToolsToolDescV1 mLoad{};
+        mLoad.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+        mLoad.structSize = sizeof(mLoad);
+        mLoad.ownerPluginId = "gakumotion";
+        mLoad.name = "motion.load";
+        mLoad.description = "Load motion track";
+        mLoad.inputSchemaJson = R"({"type":"object","properties":{"motionKey":{"type":"string"}},"required":["motionKey"]})";
+        mLoad.executionThread = GAKU_AUTOTOOLS_THREAD_ANY;
+        mLoad.invoke = &MockToolMotionLoad;
+        assert(g_mock.registry.registerTool(g_mock.registry.context, &mLoad) == GAKU_OK);
+
+        GakuAutoToolsToolDescV1 mtTool{};
+        mtTool.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+        mtTool.structSize = sizeof(mtTool);
+        mtTool.ownerPluginId = "gakumotion";
+        mtTool.name = "motion.main_check";
+        mtTool.description = "Verify Unity main thread execution";
+        mtTool.executionThread = GAKU_AUTOTOOLS_THREAD_MAIN;
+        mtTool.invoke = &MockToolMainThreadCheck;
+        assert(g_mock.registry.registerTool(g_mock.registry.context, &mtTool) == GAKU_OK);
+
+        GakuAutoToolsToolDescV1 bigTool{};
+        bigTool.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+        bigTool.structSize = sizeof(bigTool);
+        bigTool.ownerPluginId = "gakumotion";
+        bigTool.name = "motion.big_payload";
+        bigTool.description = "40KB JSON response";
+        bigTool.executionThread = GAKU_AUTOTOOLS_THREAD_ANY;
+        bigTool.invoke = &MockToolLarge40KB;
+        assert(g_mock.registry.registerTool(g_mock.registry.context, &bigTool) == GAKU_OK);
+    }
+
+    auto tools1 = HttpCall(testPort, "GET", "/tools", "", "secret-test-token");
+    assert(tools1.statusCode == 200);
+    assert(tools1.body.find("\"motion.load\"") != std::string::npos);
+    assert(tools1.body.find("\"motion.main_check\"") != std::string::npos);
+
+    auto callLoad = HttpCall(testPort, "POST", "/call",
+        R"({"name":"motion.load","arguments":{"motionKey":"test/wave.vmd"}})", "secret-test-token");
+    assert(callLoad.statusCode == 200);
+    assert(callLoad.body.find("\"test/wave.vmd\"") != std::string::npos);
+    assert(g_mock.lastMotionLoaded == "test/wave.vmd");
+
+    auto callMt = HttpCall(testPort, "POST", "/call",
+        R"({"name":"motion.main_check","arguments":{}})", "secret-test-token");
+    assert(callMt.statusCode == 200);
+    assert(callMt.body.find("\"onMainThread\":true") != std::string::npos);
+
+    auto callBig = HttpCall(testPort, "POST", "/call",
+        R"({"name":"motion.big_payload"})", "secret-test-token");
+    assert(callBig.statusCode == 200);
+    assert(callBig.body.size() > 40u * 1024u);
+
+    auto callUnknown = HttpCall(testPort, "POST", "/call",
+        R"({"name":"no.such.tool"})", "secret-test-token");
+    assert(callUnknown.statusCode == 404);
+
+    // Removed legacy business endpoints MUST return 404
+    assert(HttpCall(testPort, "GET", "/motion/list", "", "secret-test-token").statusCode == 404);
+    assert(HttpCall(testPort, "POST", "/motion/command", "{}", "secret-test-token").statusCode == 404);
+    assert(HttpCall(testPort, "GET", "/scene/nodes", "", "secret-test-token").statusCode == 404);
+    assert(HttpCall(testPort, "GET", "/diag/physics", "", "secret-test-token").statusCode == 404);
+    assert(HttpCall(testPort, "GET", "/diag/face", "", "secret-test-token").statusCode == 404);
+    assert(HttpCall(testPort, "POST", "/screenshot/3d", "{}", "secret-test-token").statusCode == 404);
+    std::printf("[PASS] GET /tools, POST /call (main-thread + >16KB retry), and legacy endpoint removal\n");
+
+    // 5. Thread isolation + VirtualInput tap via POST /call("base.tap") + swipe via /input/swipe
+    std::atomic<bool> tapDone{false};
+    std::thread nonUnityReader([&]() {
+        auto fn = reinterpret_cast<BOOL(WINAPI*)(LPPOINT)>(g_mock.detourGetCursorPos);
+        assert(fn != nullptr);
+        while (!tapDone.load(std::memory_order_acquire))
+        {
+            POINT p{};
+            assert(fn(&p) != FALSE);
+            assert(p.x == 999 && p.y == 888);
+            Sleep(2);
+        }
+    });
+
+    auto tapRes = HttpCall(testPort, "POST", "/call",
+        R"({"name":"base.tap","arguments":{"x":123,"y":245,"holdMs":140}})", "secret-test-token");
+    tapDone.store(true, std::memory_order_release);
+    nonUnityReader.join();
+    assert(tapRes.statusCode == 200);
+    Sleep(30);
+
+    POINT expectedScreen{123, 245};
+    ClientToScreen(g_mock.unityHwnd.load(), &expectedScreen);
+
+    {
+        std::lock_guard<std::mutex> lock(g_mock.msgMutex);
+        bool sawDown = false, sawUp = false;
+        for (const auto& m : g_mock.messages)
+        {
+            if (m.msg == WM_LBUTTONDOWN && m.x == 123 && m.y == 245)
+            {
+                sawDown = true;
+                assert(m.spoofedCursor.x == expectedScreen.x && m.spoofedCursor.y == expectedScreen.y);
+                assert((m.keyState & 0x8000) != 0);
+                assert((m.asyncKeyState & 0x8000) != 0);
+            }
+            if (m.msg == WM_LBUTTONUP && m.x == 123 && m.y == 245)
+            {
+                sawUp = true;
+                assert(m.spoofedCursor.x == expectedScreen.x && m.spoofedCursor.y == expectedScreen.y);
+                assert(m.keyState == 0);
+            }
+        }
+        assert(sawDown && sawUp);
+        g_mock.messages.clear();
+    }
+
+    auto swipeRes = HttpCall(testPort, "POST", "/input/swipe",
+        R"({"x1":100,"y1":500,"x2":100,"y2":200,"durationMs":80,"holdMs":80,"fps":60})", "secret-test-token");
+    assert(swipeRes.statusCode == 200);
+    Sleep(30);
+    {
+        std::lock_guard<std::mutex> lock(g_mock.msgMutex);
+        int moveCount = 0;
+        bool sawEndUp = false;
+        for (const auto& m : g_mock.messages)
+        {
+            if (m.msg == WM_MOUSEMOVE) ++moveCount;
+            if (m.msg == WM_LBUTTONUP && m.x == 100 && m.y == 200) sawEndUp = true;
+        }
+        assert(moveCount >= 4 && sawEndUp);
+    }
+    std::printf("[PASS] VirtualInput tap (via base.tap) & swipe (via /input/swipe)\n");
+
+    // 6. Frame provider delegation on GET /frame.raw and alias GET /frame/bgr
+    {
+        GakuAutoToolsFrameProviderV1 fp{};
+        fp.abiVersion = GAKU_AUTOTOOLS_REGISTRY_VERSION;
+        fp.structSize = sizeof(fp);
+        fp.ownerPluginId = "screenshotmanager";
+        fp.captureBgr24 = &MockCaptureBgr24Provider;
+        assert(g_mock.registry.registerFrameProvider(g_mock.registry.context, &fp) == GAKU_OK);
+    }
+
+    auto frameRaw = HttpCall(testPort, "GET", "/frame.raw?width=4&height=2", "", "secret-test-token");
+    assert(frameRaw.statusCode == 200);
+    assert(frameRaw.headers.find("X-Frame-Width: 4") != std::string::npos);
+    assert(frameRaw.headers.find("X-Frame-Height: 2") != std::string::npos);
+    assert(frameRaw.headers.find("X-Frame-Format: bgr24") != std::string::npos);
+    assert(frameRaw.headers.find("X-Unity-Frame: 99") != std::string::npos);
+    assert(frameRaw.headers.find("X-Frame-Source: screenshotmanager") != std::string::npos);
+    assert(frameRaw.body.size() == 4u * 2u * 3u);
+    const auto* px = reinterpret_cast<const uint8_t*>(frameRaw.body.data());
+    assert(px[0] == 10 && px[1] == 20 && px[2] == 30);
+    assert(px[3] == 11 && px[4] == 20 && px[5] == 30);
+    assert(px[12] == 10 && px[13] == 21 && px[14] == 30);
+
+    auto frameAlias = HttpCall(testPort, "GET", "/frame/bgr?width=4&height=2", "", "secret-test-token");
+    assert(frameAlias.statusCode == 200);
+    assert(frameAlias.headers.find("X-Frame-Source: screenshotmanager") != std::string::npos);
+    assert(frameAlias.body == frameRaw.body);
+
+    // Still NO Present hook acquired while frame provider is active
+    {
+        std::lock_guard<std::mutex> lock(g_mock.hookMutex);
+        assert(g_mock.hooks.size() == 3);
+    }
+
+    // 7. Unregister frame provider -> lazy self-owned Present hook acquired on /frame.raw
+    assert(g_mock.registry.unregisterFrameProvider(g_mock.registry.context, "screenshotmanager") == GAKU_OK);
+    auto frameFallback = HttpCall(testPort, "GET", "/frame.raw?width=4&height=2", "", "secret-test-token");
+    // No real DXGI swapchain renders to the test window, so it times out cleanly with 503 after acquiring Present hook
+    assert(frameFallback.statusCode == 503);
+    {
+        std::lock_guard<std::mutex> lock(g_mock.hookMutex);
+        // Lazy Present hook was acquired (3 VirtualInput + 1 Present)
+        assert(g_mock.hooks.size() == 4);
+    }
+    auto statusAfter = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
+    assert(statusAfter.statusCode == 200);
+    assert(statusAfter.body.find("\"hookInstalled\":true") != std::string::npos);
+    std::printf("[PASS] Frame provider delegation & lazy PresentCapture fallback\n");
+
+    // 8. Unregister owner removes dynamic plugin tools
+    assert(g_mock.registry.unregisterOwner(g_mock.registry.context, "gakumotion") == GAKU_OK);
+    auto toolsAfter = HttpCall(testPort, "GET", "/tools", "", "secret-test-token");
+    assert(toolsAfter.body.find("\"motion.load\"") == std::string::npos);
+    assert(toolsAfter.body.find("\"base.status\"") != std::string::npos);
+
+    // 9. Clean shutdown releases all hooks (including lazy Present hook)
+    desc.shutdown(pluginState);
+    assert(g_mock.hooks.empty());
+
+    stopWindow.store(true, std::memory_order_release);
+    unityThread.join();
+    FreeLibrary(mod);
+    WSACleanup();
+    std::printf("[PASS] All native GakuAutoTools tests passed!\n");
+    return 0;
+}

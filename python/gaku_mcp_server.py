@@ -1,0 +1,605 @@
+"""Zero-dependency stdio MCP server bridging Antigravity to GakuAutoTools.dll."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from client import (  # noqa: E402
+    GakuAutoToolsClient,
+    GakuClientError,
+    GakuOfflineError,
+    compact_ui_snapshot,
+    configure_gakuloader_profile,
+    read_log_tail,
+)
+
+DEFAULT_CAPTURE_DIR = Path(
+    os.environ.get("GAKU_AUTOTOOLS_CAPTURES", str(HERE.parent / "captures"))
+)
+DEFAULT_INI_PATH = Path(
+    os.environ.get("GAKU_LOADER_INI", r"F:\Games\gakumas\GakuLoader\Configs\gakuloader.ini")
+)
+DEFAULT_LOG_PATH = Path(
+    os.environ.get("GAKU_LOADER_LOG", r"F:\Games\gakumas\GakuLoader\Logs\gakuloader.log")
+)
+DEFAULT_LAUNCHER = Path(
+    os.environ.get("GAKU_LAUNCHER_PATH", r"F:\Games\gakumas\gakumas (bypass DMM).lnk")
+)
+
+_REGISTRY_TO_MCP_ALIASES: dict[str, str] = {
+    "screenshot.capture_3d": "gaku_screenshot_3d",
+}
+
+_DYNAMIC_TOOL_MAP: dict[str, str] = {}
+
+
+def registry_name_to_mcp_name(reg_name: str) -> str:
+    if reg_name in _REGISTRY_TO_MCP_ALIASES:
+        return _REGISTRY_TO_MCP_ALIASES[reg_name]
+    sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", reg_name.replace(".", "_"))
+    return f"gaku_{sanitized}"
+
+
+def _static_tool_defs() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "gaku_launch_game",
+            "description": "Optionally switch gakuloader.ini profile ('debug' or 'hiro') and launch the game, waiting for GakuAutoTools to come online.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_path": {"type": "string", "description": "Path to shortcut (.lnk) or exe. Optional."},
+                    "wait_s": {"type": "number", "default": 60.0},
+                    "profile": {"type": "string", "enum": ["debug", "hiro"]},
+                    "ini_path": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "gaku_stop_game",
+            "description": "Terminate the running game process (e.g. before deploying an updated plugin DLL) and wait until GakuAutoTools goes offline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wait_s": {"type": "number", "default": 10.0},
+                    "force": {"type": "boolean", "default": True},
+                    "process_name": {"type": "string", "default": "gakumas.exe"},
+                },
+            },
+        },
+        {
+            "name": "gaku_status",
+            "description": "Query GakuAutoTools health, window dimensions, registry status, and GakuLoader config/log paths.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "gaku_ui_snapshot",
+            "description": "Read active visible Unity UI texts/buttons with coordinates. Defaults to compact mode (deduped, on-screen, without verbose paths) to minimize tokens.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filter": {"type": "string", "default": ""},
+                    "include_buttons": {"type": "boolean", "default": False},
+                    "compact": {"type": "boolean", "default": True},
+                    "limit": {"type": "integer", "default": 80},
+                    "include_paths": {"type": "boolean", "default": False},
+                    "include_rect": {"type": "boolean", "default": False},
+                    "include_offscreen": {"type": "boolean", "default": False},
+                    "timeout_ms": {"type": "integer"},
+                },
+            },
+        },
+        {
+            "name": "gaku_tap",
+            "description": "Send an in-process virtual cursor tap at client coordinates (x, y) without moving the game window or stealing the physical cursor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "hold_ms": {"type": "integer", "default": 60},
+                    "activate": {"type": "boolean", "default": False},
+                    "wait_ms": {"type": "integer", "default": 0, "description": "Optional post-tap settle wait (ms, up to 10000)."},
+                },
+                "required": ["x", "y"],
+            },
+        },
+        {
+            "name": "gaku_tap_text",
+            "description": "Find a visible UI element by text and tap its center (+ optional offset, e.g. offset_y=-35 for grid icons), blocking dangerous jewel/retire labels by default.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "exact": {"type": "boolean", "default": False},
+                    "index": {"type": "integer", "default": 0},
+                    "offset_x": {"type": "integer", "default": 0},
+                    "offset_y": {"type": "integer", "default": 0},
+                    "hold_ms": {"type": "integer", "default": 60},
+                    "activate": {"type": "boolean", "default": False},
+                    "wait_ms": {"type": "integer", "default": 0},
+                    "allow_danger": {"type": "boolean", "default": False},
+                },
+                "required": ["text"],
+            },
+        },
+        {
+            "name": "gaku_wait_for",
+            "description": "Wait for game scene, topScreen, UI text, motion_ready, actor_ready, physics_ready, or tick progress without external timer turns.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "active_scene": {"type": "string", "default": ""},
+                    "top_screen": {"type": "string", "default": ""},
+                    "ui_text": {"type": "string", "default": ""},
+                    "motion_ready": {"type": "boolean"},
+                    "actor_ready": {"type": "boolean"},
+                    "physics_ready": {"type": "boolean"},
+                    "delta_ticks": {"type": "integer", "default": 0},
+                    "timeout_s": {"type": "number", "default": 15.0},
+                    "poll_ms": {"type": "integer", "default": 400},
+                },
+            },
+        },
+        {
+            "name": "gaku_swipe",
+            "description": "Send an in-process virtual cursor swipe from (x1, y1) to (x2, y2) with optional endpoint hold_ms to eliminate scroll inertia.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x1": {"type": "integer"},
+                    "y1": {"type": "integer"},
+                    "x2": {"type": "integer"},
+                    "y2": {"type": "integer"},
+                    "duration_ms": {"type": "integer", "default": 300},
+                    "hold_ms": {"type": "integer", "default": 0},
+                    "fps": {"type": "integer", "default": 60},
+                    "activate": {"type": "boolean", "default": False},
+                },
+                "required": ["x1", "y1", "x2", "y2"],
+            },
+        },
+        {
+            "name": "gaku_set_input_guard",
+            "description": "Enable or disable suppression of physical VK_LBUTTON polling on the Unity thread while automation owns the session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"enabled": {"type": "boolean"}},
+                "required": ["enabled"],
+            },
+        },
+        {
+            "name": "gaku_fit_window",
+            "description": "Resize the Unity game client area in-process (9:16 work-area fit by default, or explicit width/height).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
+                },
+            },
+        },
+        {
+            "name": "gaku_capture_window",
+            "description": "Capture the full 2D+3D game window to a PNG file on disk and return its path/dimensions (never base64). Name may omit '.png'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "output_dir": {"type": "string"},
+                    "name": {"type": "string", "description": "Optional filename stem or .png filename."},
+                    "method": {"type": "string", "enum": ["auto", "present", "maafw", "gdi"], "default": "auto"},
+                },
+            },
+        },
+        {
+            "name": "gaku_capture_diff",
+            "description": "Capture two frames separated by delay_ms and return pure-text full-frame and optional ROI pixel-diff metrics (zero images saved unless save_images=True).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "delay_ms": {"type": "integer", "default": 1000},
+                    "threshold": {"type": "integer", "default": 10},
+                    "method": {"type": "string", "enum": ["auto", "present", "maafw", "gdi"], "default": "auto"},
+                    "rois": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "rect": {
+                                    "type": "array",
+                                    "items": {"type": "integer"},
+                                    "minItems": 4,
+                                    "maxItems": 4,
+                                },
+                            },
+                            "required": ["rect"],
+                        },
+                    },
+                    "save_images": {"type": "boolean", "default": False},
+                    "output_dir": {"type": "string"},
+                    "name_prefix": {"type": "string", "default": "diff"},
+                },
+            },
+        },
+        {
+            "name": "gaku_log_tail",
+            "description": "Read the last N lines of GakuLoader's log (default gakuloader.log) with optional substring/regex filter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lines": {"type": "integer", "default": 40},
+                    "pattern": {"type": "string", "default": ""},
+                    "log_path": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "gaku_tools",
+            "description": "List all tools currently registered in GakuAutoTools (base.* and loaded plugin tools).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner": {"type": "string", "description": "Optional owner plugin ID filter."},
+                },
+            },
+        },
+        {
+            "name": "gaku_call",
+            "description": "Invoke any registered GakuAutoTools tool by its registry name (e.g. 'motion.load', 'screenshot.capture_3d').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Exact registry tool name."},
+                    "arguments": {"type": "object", "description": "JSON arguments object."},
+                },
+                "required": ["name"],
+            },
+        },
+    ]
+
+
+def _refresh_dynamic_tools(client: GakuAutoToolsClient) -> list[dict[str, Any]]:
+    static_tools = _static_tool_defs()
+    static_names = {t["name"] for t in static_tools}
+    resp = client.list_tools()
+    raw_tools = resp.get("tools") or []
+
+    new_map: dict[str, str] = {}
+    dynamic_defs: list[dict[str, Any]] = []
+    seen: set[str] = set(static_names)
+
+    for item in raw_tools:
+        if not isinstance(item, dict):
+            continue
+        reg_name = str(item.get("name") or "")
+        if not reg_name or reg_name.startswith("base."):
+            continue
+        mcp_name = registry_name_to_mcp_name(reg_name)
+        if mcp_name in seen:
+            continue
+        seen.add(mcp_name)
+        new_map[mcp_name] = reg_name
+
+        schema = item.get("inputSchema")
+        if not isinstance(schema, dict) or not schema:
+            schema = {"type": "object", "properties": {}}
+        elif "type" not in schema:
+            schema = {"type": "object", **schema}
+
+        desc = str(item.get("description") or f"Registered plugin tool '{reg_name}'.")
+        owner = str(item.get("owner") or "")
+        if owner and f"[{owner}]" not in desc:
+            desc = f"[{owner}] {desc}"
+
+        dynamic_defs.append(
+            {
+                "name": mcp_name,
+                "description": desc,
+                "inputSchema": schema,
+            }
+        )
+
+    _DYNAMIC_TOOL_MAP.clear()
+    _DYNAMIC_TOOL_MAP.update(new_map)
+    return dynamic_defs
+
+
+def _tool_defs(client: GakuAutoToolsClient | None = None) -> list[dict[str, Any]]:
+    tools = list(_static_tool_defs())
+    if client is None:
+        return tools
+    try:
+        tools.extend(_refresh_dynamic_tools(client))
+    except GakuClientError:
+        pass
+    return tools
+
+
+def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
+    a = args or {}
+    try:
+        if name == "gaku_launch_game":
+            profile_res = None
+            if profile := a.get("profile"):
+                ini_path = Path(a.get("ini_path") or DEFAULT_INI_PATH)
+                profile_res = configure_gakuloader_profile(ini_path, str(profile))
+            target = Path(a.get("target_path") or DEFAULT_LAUNCHER)
+            res = client.launch_game(target, wait_s=float(a.get("wait_s", 60.0)))
+            if profile_res is not None:
+                res["profile"] = profile_res
+            return res, not bool(res.get("ok"))
+
+        if name == "gaku_stop_game":
+            res = client.stop_game(
+                wait_s=float(a.get("wait_s", 10.0)),
+                force=bool(a.get("force", True)),
+                process_name=str(a.get("process_name", "gakumas.exe")),
+            )
+            return res, not bool(res.get("ok"))
+
+        if name == "gaku_status":
+            st = client.status()
+            st.setdefault(
+                "defaults",
+                {
+                    "iniPath": str(DEFAULT_INI_PATH),
+                    "logPath": str(DEFAULT_LOG_PATH),
+                    "launcherPath": str(DEFAULT_LAUNCHER),
+                    "captureDir": str(DEFAULT_CAPTURE_DIR),
+                },
+            )
+            return st, False
+
+        if name == "gaku_ui_snapshot":
+            include_buttons = bool(a.get("include_buttons", False))
+            raw = client.ui_snapshot(
+                filter_text=str(a.get("filter", "")),
+                include_buttons=include_buttons,
+                timeout_ms=int(a["timeout_ms"]) if a.get("timeout_ms") else None,
+            )
+            if bool(a.get("compact", True)):
+                return compact_ui_snapshot(
+                    raw,
+                    limit=int(a.get("limit", 80)),
+                    include_paths=bool(a.get("include_paths", False)),
+                    include_rect=bool(a.get("include_rect", False)),
+                    include_offscreen=bool(a.get("include_offscreen", False)),
+                ), False
+            return raw, False
+
+        if name == "gaku_tap":
+            return client.tap(
+                int(a["x"]),
+                int(a["y"]),
+                hold_ms=int(a.get("hold_ms", 60)),
+                activate=bool(a.get("activate", False)),
+                wait_ms=int(a.get("wait_ms", 0)),
+            ), False
+
+        if name == "gaku_tap_text":
+            res = client.tap_text(
+                str(a["text"]),
+                exact=bool(a.get("exact", False)),
+                index=int(a.get("index", 0)),
+                offset_x=int(a.get("offset_x", 0)),
+                offset_y=int(a.get("offset_y", 0)),
+                hold_ms=int(a.get("hold_ms", 60)),
+                activate=bool(a.get("activate", False)),
+                wait_ms=int(a.get("wait_ms", 0)),
+                allow_danger=bool(a.get("allow_danger", False)),
+            )
+            return res, not bool(res.get("ok"))
+
+        if name == "gaku_wait_for":
+            res = client.wait_for(
+                active_scene=str(a.get("active_scene", "")),
+                top_screen=str(a.get("top_screen", "")),
+                ui_text=str(a.get("ui_text", "")),
+                motion_ready=bool(a["motion_ready"]) if "motion_ready" in a and a["motion_ready"] is not None else None,
+                actor_ready=bool(a["actor_ready"]) if "actor_ready" in a and a["actor_ready"] is not None else None,
+                physics_ready=bool(a["physics_ready"]) if "physics_ready" in a and a["physics_ready"] is not None else None,
+                delta_ticks=int(a.get("delta_ticks", 0)),
+                timeout_s=float(a.get("timeout_s", 15.0)),
+                poll_ms=int(a.get("poll_ms", 400)),
+            )
+            return res, not bool(res.get("ok"))
+
+        if name == "gaku_swipe":
+            return client.swipe(
+                int(a["x1"]),
+                int(a["y1"]),
+                int(a["x2"]),
+                int(a["y2"]),
+                duration_ms=int(a.get("duration_ms", 300)),
+                hold_ms=int(a.get("hold_ms", 0)),
+                fps=int(a.get("fps", 60)),
+                activate=bool(a.get("activate", False)),
+            ), False
+
+        if name == "gaku_set_input_guard":
+            return client.set_input_guard(bool(a["enabled"])), False
+
+        if name == "gaku_fit_window":
+            w = a.get("width")
+            h = a.get("height")
+            if w and h:
+                return client.resize_window(int(w), int(h)), False
+            return client.fit_window(), False
+
+        if name == "gaku_capture_window":
+            out_dir = Path(a.get("output_dir") or DEFAULT_CAPTURE_DIR)
+            return client.save_window_png(
+                out_dir,
+                name=a.get("name"),
+                method=str(a.get("method", "auto")),
+            ), False
+
+        if name == "gaku_capture_diff":
+            out_dir = Path(a.get("output_dir") or DEFAULT_CAPTURE_DIR)
+            return client.capture_diff(
+                delay_ms=int(a.get("delay_ms", 1000)),
+                threshold=int(a.get("threshold", 10)),
+                method=str(a.get("method", "auto")),
+                rois=list(a.get("rois") or []) or None,
+                save_images=bool(a.get("save_images", False)),
+                output_dir=out_dir,
+                name_prefix=str(a.get("name_prefix", "diff")),
+            ), False
+
+        if name == "gaku_log_tail":
+            log_path = Path(a.get("log_path") or DEFAULT_LOG_PATH)
+            res = read_log_tail(
+                log_path,
+                lines=int(a.get("lines", 40)),
+                pattern=str(a.get("pattern", "")),
+            )
+            return res, not bool(res.get("ok"))
+
+        if name == "gaku_tools":
+            res = client.list_tools()
+            owner_filter = str(a.get("owner") or "").strip()
+            if owner_filter and isinstance(res.get("tools"), list):
+                res = {
+                    **res,
+                    "tools": [t for t in res["tools"] if isinstance(t, dict) and t.get("owner") == owner_filter],
+                }
+            return res, not bool(res.get("ok", True))
+
+        if name == "gaku_call":
+            reg_name = str(a["name"])
+            raw_args = a.get("arguments")
+            if raw_args is not None and not isinstance(raw_args, dict):
+                return {"ok": False, "error": "Field 'arguments' must be an object"}, True
+            res = client.call_tool(reg_name, raw_args or {})
+            return res, (res.get("ok") is False)
+
+        # Dynamic plugin tool dispatch
+        reg_name = _DYNAMIC_TOOL_MAP.get(name)
+        if not reg_name:
+            _refresh_dynamic_tools(client)
+            reg_name = _DYNAMIC_TOOL_MAP.get(name)
+        if reg_name:
+            res = client.call_tool(reg_name, a)
+            return res, (res.get("ok") is False)
+
+        return {"ok": False, "error": f"Unknown tool: {name}"}, True
+
+    except GakuOfflineError as e:
+        return {"ok": False, "state": "game_not_running", "error": str(e)}, True
+    except (GakuClientError, KeyError, ValueError, FileNotFoundError) as e:
+        return {"ok": False, "state": "plugin_error", "error": str(e)}, True
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "state": "internal_error", "error": f"{type(e).__name__}: {e}"}, True
+
+
+def handle_rpc(client: GakuAutoToolsClient, msg: dict[str, Any]) -> dict[str, Any] | None:
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    # Notifications have no id
+    if msg_id is None:
+        return None
+
+    if method == "initialize":
+        proto = params.get("protocolVersion") or "2024-11-05"
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {"listChanged": True}},
+                "serverInfo": {"name": "gaku-autotools", "version": "0.2.0"},
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": _tool_defs(client)}}
+
+    if method == "tools/call":
+        tname = str(params.get("name", ""))
+        targs = params.get("arguments")
+        payload, is_err = dispatch_tool(client, tname, targs if isinstance(targs, dict) else {})
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "isError": is_err,
+            },
+        }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def _read_message(stream) -> tuple[dict[str, Any] | None, str]:
+    while True:
+        line = stream.readline()
+        if not line:
+            return None, "line"
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith(b"content-length:"):
+            length = int(stripped.split(b":", 1)[1].strip())
+            while True:
+                hdr = stream.readline()
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            body = stream.read(length)
+            return json.loads(body.decode("utf-8")), "lsp"
+        return json.loads(stripped.decode("utf-8")), "line"
+
+
+def _write_message(stream, msg: dict[str, Any], framing: str) -> None:
+    raw = json.dumps(msg, ensure_ascii=False).encode("utf-8")
+    if framing == "lsp":
+        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+        stream.write(header + raw)
+    else:
+        stream.write(raw + b"\n")
+    stream.flush()
+
+
+def main() -> int:
+    client = GakuAutoToolsClient()
+    in_stream = sys.stdin.buffer
+    out_stream = sys.stdout.buffer
+    while True:
+        try:
+            msg, framing = _read_message(in_stream)
+        except Exception as e:  # noqa: BLE001
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {e}"},
+            }
+            _write_message(out_stream, err_resp, "line")
+            continue
+        if msg is None:
+            break
+        resp = handle_rpc(client, msg)
+        if resp is not None:
+            _write_message(out_stream, resp, framing)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
