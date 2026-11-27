@@ -9,7 +9,7 @@ param(
     [string]$WindowsSdkRoot = '',
     [string]$VisualStudioPath = '',
     [switch]$Deploy,
-    [string]$DeployDir = 'F:\Games\gakumas\GakuLoader\plugins'
+    [string]$DeployDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,8 +49,25 @@ if ($Target -in @('Runtime', 'All')) {
     }
 
     if ($Deploy) {
-        if (-not (Test-Path -LiteralPath $DeployDir -PathType Container)) {
-            throw ('Deploy directory does not exist: ' + $DeployDir)
+        if ([string]::IsNullOrWhiteSpace($DeployDir)) {
+            if (-not [string]::IsNullOrWhiteSpace($env:GAKU_LOADER_PLUGINS)) {
+                $DeployDir = $env:GAKU_LOADER_PLUGINS
+            } elseif (-not [string]::IsNullOrWhiteSpace($env:GAKU_GAME_ROOT)) {
+                $DeployDir = Join-Path $env:GAKU_GAME_ROOT 'GakuLoader\plugins'
+            } else {
+                foreach ($candRoot in @('F:\Games\gakumas', 'C:\Games\gakumas', 'D:\Games\gakumas', (Join-Path $env:LOCALAPPDATA 'DMMGamePlayer\gakumas'))) {
+                    if (-not [string]::IsNullOrWhiteSpace($candRoot)) {
+                        $candPlugins = Join-Path $candRoot 'GakuLoader\plugins'
+                        if (Test-Path -LiteralPath $candPlugins -PathType Container) {
+                            $DeployDir = $candPlugins
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($DeployDir) -or -not (Test-Path -LiteralPath $DeployDir -PathType Container)) {
+            throw ('Deploy directory not found. Pass -DeployDir <GakuLoader/plugins> or set GAKU_LOADER_PLUGINS / GAKU_GAME_ROOT.')
         }
         $dstPath = Join-Path $DeployDir 'GakuAutoTools.dll'
         Copy-Item -LiteralPath $dllPath -Destination $dstPath -Force

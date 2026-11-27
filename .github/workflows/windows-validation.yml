@@ -1,0 +1,35 @@
+name: GakuAutoTools Validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-and-python:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build native DLL and run C++ host tests
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Target All
+
+      - name: Run zero-dependency Python unit tests
+        shell: powershell
+        run: python -m unittest discover -s python -p "test_*.py" -v
+
+      - name: Validate bundled JSON flows (dry-run)
+        shell: powershell
+        run: |
+          python python\flow_runner.py list --json
+          python python\flow_runner.py run title_to_home --dry-run --json
+          python python\flow_runner.py run home_to_dance_room --dry-run --json

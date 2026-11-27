@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from client import GakuAutoToolsClient, configure_gakuloader_profile  # noqa: E402
+from client import GakuAutoToolsClient, configure_gakuloader_profile, discover_game_paths  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_prof = sub.add_parser("profile")
     p_prof.add_argument("mode", choices=("debug", "hiro"))
-    p_prof.add_argument("--ini", default=r"F:\Games\gakumas\GakuLoader\Configs\gakuloader.ini")
+    p_prof.add_argument("--ini", default="", help="Path to gakuloader.ini (auto-discovered if omitted)")
 
     args = ap.parse_args(argv)
     client = GakuAutoToolsClient(base_url=args.url, token=args.token)
@@ -82,7 +82,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "guard":
         out = client.set_input_guard(args.state == "on")
     elif args.cmd == "profile":
-        out = configure_gakuloader_profile(args.ini, args.mode)
+        ini_path = args.ini.strip() or discover_game_paths().get("iniPath") or ""
+        if not ini_path:
+            raise FileNotFoundError("Could not auto-discover gakuloader.ini; pass --ini explicitly or set GAKU_LOADER_INI")
+        out = configure_gakuloader_profile(ini_path, args.mode)
     else:
         raise ValueError(args.cmd)
 
