@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import binascii
 import configparser
 import ctypes
 import ctypes.wintypes as wt
@@ -9,16 +10,16 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any
-
-import numpy as np
 
 
 DEFAULT_URL = "http://127.0.0.1:17170"
@@ -33,7 +34,174 @@ DANGER_KEYWORDS: tuple[str, ...] = (
     "放弃",
     "重置",
     "清除缓存",
+    "清除全部缓存",
+    "删除本地数据",
+    "データ削除",
 )
+DANGER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"ジュエル"),
+    re.compile(r"購入"),
+    re.compile(r"課金"),
+    re.compile(r"有償"),
+    re.compile(r"破棄"),
+    re.compile(r"リタイア"),
+    re.compile(r"キャッシュ"),
+    re.compile(r"データ削除"),
+    re.compile(r"初期化"),
+    re.compile(r"アカウント削除"),
+    re.compile(r"宝石"),
+    re.compile(r"购买"),
+    re.compile(r"充值"),
+    re.compile(r"付费"),
+    re.compile(r"放弃"),
+    re.compile(r"重置"),
+    re.compile(r"清除.*缓存"),
+    re.compile(r"删除.*数据"),
+    re.compile(r"清除数据"),
+    re.compile(r"注销"),
+    re.compile(r"clear\s+cache", re.IGNORECASE),
+    re.compile(r"delete\s+.*data", re.IGNORECASE),
+    re.compile(r"reset\s+account", re.IGNORECASE),
+)
+
+
+def match_danger_label(text: str, path: str = "") -> str | None:
+    """Return matched danger pattern/keyword if text or node path looks destructive/irreversible."""
+    for target in (text or "", path or ""):
+        if not target:
+            continue
+        for rx in DANGER_PATTERNS:
+            m = rx.search(target)
+            if m:
+                return m.group(0)
+        for kw in DANGER_KEYWORDS:
+            if kw in target:
+                return kw
+    return None
+
+
+def _get_numpy() -> Any | None:
+    try:
+        import numpy as np  # type: ignore
+
+        return np
+    except ImportError:
+        return None
+
+
+class BgrFrame:
+    """Pure-stdlib BGR24 image buffer compatible with shape/tobytes callers when numpy is absent."""
+
+    __slots__ = ("width", "height", "data")
+
+    def __init__(self, width: int, height: int, data: bytes) -> None:
+        w = int(width)
+        h = int(height)
+        raw = bytes(data)
+        if w <= 0 or h <= 0 or len(raw) != w * h * 3:
+            raise ValueError(f"Invalid BgrFrame dimensions {w}x{h} for {len(raw)} bytes")
+        self.width = w
+        self.height = h
+        self.data = raw
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (self.height, self.width, 3)
+
+    @property
+    def size(self) -> int:
+        return len(self.data)
+
+    def tobytes(self) -> bytes:
+        return self.data
+
+
+def _unpack_bgr(img: Any) -> tuple[int, int, bytes]:
+    if isinstance(img, BgrFrame):
+        return img.width, img.height, img.data
+    shape = getattr(img, "shape", None)
+    if not shape or len(shape) != 3 or int(shape[2]) < 3:
+        raise GakuClientError(f"Expected HxWx3 BGR frame, got shape={shape!r}")
+    h, w = int(shape[0]), int(shape[1])
+    np = _get_numpy()
+    if np is not None and isinstance(img, np.ndarray):
+        arr = np.ascontiguousarray(img[:, :, :3], dtype=np.uint8)
+        return w, h, arr.tobytes()
+    return w, h, bytes(img.tobytes())
+
+
+def discover_game_paths(client: GakuAutoToolsClient | None = None) -> dict[str, str]:
+    """Resolve game/loader/capture paths from env vars, live /status, or existing install dirs."""
+    here = Path(__file__).resolve().parent
+    env_game = os.environ.get("GAKU_GAME_ROOT", "").strip()
+    env_local = os.environ.get("GAKU_LOADER_ROOT", "").strip()
+    env_ini = os.environ.get("GAKU_LOADER_INI", "").strip()
+    env_log = os.environ.get("GAKU_LOADER_LOG", "").strip()
+    env_launcher = os.environ.get("GAKU_LAUNCHER_PATH", "").strip()
+    env_captures = os.environ.get("GAKU_AUTOTOOLS_CAPTURES", "").strip()
+
+    live_paths: dict[str, str] = {}
+    if client is not None:
+        try:
+            st = client.status()
+            if isinstance(st.get("paths"), dict):
+                live_paths = {str(k): str(v) for k, v in st["paths"].items() if v}
+        except GakuClientError:
+            pass
+
+    game_root = env_game or live_paths.get("gameRoot", "")
+    if not game_root:
+        candidates = [
+            Path(r"F:\Games\gakumas"),
+            Path(r"C:\Games\gakumas"),
+            Path(r"D:\Games\gakumas"),
+        ]
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "DMMGamePlayer" / "gakumas")
+        for cand in candidates:
+            if cand.is_dir() and ((cand / "gakumas.exe").is_file() or (cand / "GakuLoader").is_dir()):
+                game_root = str(cand)
+                break
+
+    local_root = env_local or live_paths.get("localRoot", "")
+    if not local_root and game_root:
+        cand_local = Path(game_root) / "GakuLoader"
+        if cand_local.is_dir():
+            local_root = str(cand_local)
+
+    plugins_root = live_paths.get("pluginsRoot", "")
+    if not plugins_root and local_root:
+        cand_plugins = Path(local_root) / "plugins"
+        if cand_plugins.is_dir():
+            plugins_root = str(cand_plugins)
+
+    ini_path = env_ini
+    if not ini_path and local_root:
+        ini_path = str(Path(local_root) / "Configs" / "gakuloader.ini")
+
+    log_path = env_log
+    if not log_path and local_root:
+        log_path = str(Path(local_root) / "Logs" / "gakuloader.log")
+
+    launcher_path = env_launcher
+    if not launcher_path and game_root:
+        for fname in ("gakumas (bypass DMM).lnk", "gakumas.exe"):
+            cand_launch = Path(game_root) / fname
+            if cand_launch.exists():
+                launcher_path = str(cand_launch)
+                break
+
+    capture_dir = env_captures or str(here.parent / "captures")
+    return {
+        "gameRoot": game_root,
+        "localRoot": local_root,
+        "pluginsRoot": plugins_root,
+        "iniPath": ini_path,
+        "logPath": log_path,
+        "launcherPath": launcher_path,
+        "captureDir": capture_dir,
+    }
 
 
 class GakuClientError(RuntimeError):
@@ -111,7 +279,7 @@ class _BITMAPINFO(ctypes.Structure):
     _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 3)]
 
 
-def grab_window_gdi_bgr(hwnd: int | None = None, title: str = "gakumas") -> np.ndarray:
+def grab_window_gdi_bgr(hwnd: int | None = None, title: str = "gakumas") -> Any:
     """Capture Unity client area BGR via Screen DC BitBlt (fallback when Present/MaaFW unavailable)."""
     u32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
@@ -155,8 +323,16 @@ def grab_window_gdi_bgr(hwnd: int | None = None, title: str = "gakumas") -> np.n
         rows = gdi32.GetDIBits(mem_dc, bmp, 0, h, raw, ctypes.byref(bi), 0)
         if rows == 0:
             raise GakuClientError("GetDIBits failed")
-        arr = np.frombuffer(raw.raw, dtype=np.uint8).reshape(h, w, 4)
-        return np.ascontiguousarray(arr[:, :, :3])
+        np = _get_numpy()
+        if np is not None:
+            arr = np.frombuffer(raw.raw, dtype=np.uint8).reshape(h, w, 4)
+            return np.ascontiguousarray(arr[:, :, :3])
+        src = raw.raw
+        bgr = bytearray(w * h * 3)
+        bgr[0::3] = src[0::4]
+        bgr[1::3] = src[1::4]
+        bgr[2::3] = src[2::4]
+        return BgrFrame(w, h, bytes(bgr))
     finally:
         gdi32.SelectObject(mem_dc, old)
         gdi32.DeleteObject(bmp)
@@ -164,7 +340,7 @@ def grab_window_gdi_bgr(hwnd: int | None = None, title: str = "gakumas") -> np.n
         u32.ReleaseDC(None, hdc_src)
 
 
-def grab_window_maafw_bgr(hwnd: int | None = None, title: str = "gakumas") -> np.ndarray:
+def grab_window_maafw_bgr(hwnd: int | None = None, title: str = "gakumas") -> Any:
     """Capture Unity client area BGR via optional MaaFramework FramePool controller."""
     from maa.controller import Win32Controller
     from maa.define import MaaWin32InputMethodEnum as I
@@ -192,25 +368,61 @@ def grab_window_maafw_bgr(hwnd: int | None = None, title: str = "gakumas") -> np
     img = job.get()
     if img is None or not getattr(img, "size", 0):
         raise GakuClientError("MaaFramework returned empty frame")
-    return np.ascontiguousarray(img)
+    np = _get_numpy()
+    if np is not None:
+        return np.ascontiguousarray(img)
+    return img
 
 
-def save_bgr_png(bgr: np.ndarray, output_path: str | Path) -> Path:
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    crc = binascii.crc32(tag + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+
+def _encode_png_bgr24_stdlib(w: int, h: int, bgr_bytes: bytes) -> bytes:
+    """Pure-stdlib 8-bit RGB PNG encoder (zero Pillow/cv2/numpy dependencies)."""
+    stride = w * 3
+    if len(bgr_bytes) != stride * h:
+        raise GakuClientError(f"Expected {stride * h} BGR bytes, got {len(bgr_bytes)}")
+    raw_scanlines = bytearray(h * (1 + stride))
+    src = memoryview(bgr_bytes)
+    dst_stride = 1 + stride
+    for y in range(h):
+        src_off = y * stride
+        dst_off = y * dst_stride
+        raw_scanlines[dst_off] = 0  # filter type None
+        row_b = src[src_off : src_off + stride]
+        raw_scanlines[dst_off + 1 : dst_off + dst_stride : 3] = row_b[2::3]
+        raw_scanlines[dst_off + 2 : dst_off + dst_stride : 3] = row_b[1::3]
+        raw_scanlines[dst_off + 3 : dst_off + dst_stride : 3] = row_b[0::3]
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_scanlines), level=6)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+def save_bgr_png(bgr: Any, output_path: str | Path) -> Path:
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        from PIL import Image
+    np = _get_numpy()
+    if np is not None and isinstance(bgr, np.ndarray):
+        try:
+            from PIL import Image
 
-        Image.fromarray(bgr[:, :, ::-1]).save(path, format="PNG")
-        return path
-    except ImportError:
-        import cv2
+            Image.fromarray(bgr[:, :, ::-1]).save(path, format="PNG")
+            return path
+        except ImportError:
+            try:
+                import cv2
 
-        ok, enc = cv2.imencode(".png", bgr)
-        if not ok:
-            raise GakuClientError("cv2.imencode('.png') failed")
-        path.write_bytes(enc.tobytes())
-        return path
+                ok, enc = cv2.imencode(".png", bgr)
+                if ok:
+                    path.write_bytes(enc.tobytes())
+                    return path
+            except ImportError:
+                pass
+    w, h, raw = _unpack_bgr(bgr)
+    path.write_bytes(_encode_png_bgr24_stdlib(w, h, raw))
+    return path
 
 
 def configure_gakuloader_profile(ini_path: str | Path, mode: str) -> dict[str, Any]:
@@ -435,7 +647,7 @@ class GakuAutoToolsClient:
     def resize_window(self, width: int, height: int) -> dict[str, Any]:
         return self._json("POST", "/window/resize", json_body={"width": int(width), "height": int(height)})
 
-    def frame_bgr(self, *, width: int = 0, height: int = 0) -> tuple[np.ndarray, dict[str, str]]:
+    def frame_bgr(self, *, width: int = 0, height: int = 0) -> tuple[Any, dict[str, str]]:
         q = {"width": width, "height": height}
         try:
             _, hdrs, raw = self._request("GET", "/frame.raw", query=q)
@@ -447,10 +659,14 @@ class GakuAutoToolsClient:
         h = int(hdrs.get("x-frame-height", "0"))
         if w <= 0 or h <= 0 or len(raw) != w * h * 3:
             raise GakuProtocolError(500, f"Malformed BGR frame ({w}x{h}, bytes={len(raw)})")
-        img = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3).copy()
+        np = _get_numpy()
+        if np is not None:
+            img: Any = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3).copy()
+        else:
+            img = BgrFrame(w, h, raw)
         return img, hdrs
 
-    def capture_window_bgr(self, *, method: str = "auto", hwnd: int | None = None) -> tuple[np.ndarray, str]:
+    def capture_window_bgr(self, *, method: str = "auto", hwnd: int | None = None) -> tuple[Any, str]:
         m = method.strip().lower()
         if m in ("auto", "present"):
             try:
@@ -480,7 +696,7 @@ class GakuAutoToolsClient:
         if not fname.lower().endswith(".png"):
             fname += ".png"
         out_path = save_bgr_png(bgr, Path(output_dir) / fname)
-        h, w = int(bgr.shape[0]), int(bgr.shape[1])
+        w, h, _ = _unpack_bgr(bgr)
         return {"ok": True, "path": str(out_path), "width": w, "height": h, "source": source}
 
     def capture_diff(
@@ -501,20 +717,54 @@ class GakuAutoToolsClient:
             time.sleep(sleep_s)
         bgr_b, src_b = self.capture_window_bgr(method=method)
 
-        if bgr_a.shape != bgr_b.shape:
-            raise GakuClientError(f"Frame dimensions changed between captures: {bgr_a.shape} vs {bgr_b.shape}")
+        w, h, raw_a = _unpack_bgr(bgr_a)
+        w_b, h_b, raw_b = _unpack_bgr(bgr_b)
+        if (w, h) != (w_b, h_b):
+            raise GakuClientError(f"Frame dimensions changed between captures: {(h, w, 3)} vs {(h_b, w_b, 3)}")
 
-        h, w = int(bgr_a.shape[0]), int(bgr_a.shape[1])
         thresh = max(0, min(255, int(threshold)))
+        np = _get_numpy()
 
-        def _metrics(arr_a: np.ndarray, arr_b: np.ndarray) -> dict[str, Any]:
-            diff = np.abs(arr_a.astype(np.int16) - arr_b.astype(np.int16))
-            pix_max = diff.max(axis=2)
+        def _metrics_rect(x0: int, y0: int, x1: int, y1: int) -> dict[str, Any]:
+            if np is not None and isinstance(bgr_a, np.ndarray) and isinstance(bgr_b, np.ndarray):
+                sub_a = bgr_a[y0:y1, x0:x1]
+                sub_b = bgr_b[y0:y1, x0:x1]
+                diff = np.abs(sub_a.astype(np.int16) - sub_b.astype(np.int16))
+                pix_max = diff.max(axis=2)
+                return {
+                    "meanAbsDiff": round(float(diff.mean()), 4),
+                    "maxAbsDiff": int(diff.max()),
+                    "gtThresholdPct": round(float((pix_max > thresh).mean() * 100.0), 4),
+                    "identical": bool(int(diff.max()) == 0),
+                }
+            # Pure-stdlib BGR pixel diff
+            total_abs = 0
+            max_abs = 0
+            gt_pixels = 0
+            pixel_count = (x1 - x0) * (y1 - y0)
+            row_stride = w * 3
+            mv_a = memoryview(raw_a)
+            mv_b = memoryview(raw_b)
+            for y in range(y0, y1):
+                base = y * row_stride
+                for x in range(x0, x1):
+                    idx = base + x * 3
+                    d0 = abs(mv_a[idx] - mv_b[idx])
+                    d1 = abs(mv_a[idx + 1] - mv_b[idx + 1])
+                    d2 = abs(mv_a[idx + 2] - mv_b[idx + 2])
+                    pmax = d0 if d0 >= d1 and d0 >= d2 else (d1 if d1 >= d2 else d2)
+                    total_abs += d0 + d1 + d2
+                    if pmax > max_abs:
+                        max_abs = pmax
+                    if pmax > thresh:
+                        gt_pixels += 1
+            mean_abs = total_abs / (pixel_count * 3) if pixel_count > 0 else 0.0
+            gt_pct = (gt_pixels / pixel_count) * 100.0 if pixel_count > 0 else 0.0
             return {
-                "meanAbsDiff": round(float(diff.mean()), 4),
-                "maxAbsDiff": int(diff.max()),
-                "gtThresholdPct": round(float((pix_max > thresh).mean() * 100.0), 4),
-                "identical": bool(int(diff.max()) == 0),
+                "meanAbsDiff": round(mean_abs, 4),
+                "maxAbsDiff": int(max_abs),
+                "gtThresholdPct": round(gt_pct, 4),
+                "identical": max_abs == 0,
             }
 
         res: dict[str, Any] = {
@@ -524,7 +774,7 @@ class GakuAutoToolsClient:
             "delayMs": int(max(0, min(15000, delay_ms))),
             "threshold": thresh,
             "sources": [src_a, src_b],
-            "fullFrame": _metrics(bgr_a, bgr_b),
+            "fullFrame": _metrics_rect(0, 0, w, h),
         }
 
         if rois:
@@ -541,7 +791,7 @@ class GakuAutoToolsClient:
                 if x1 <= x0 or y1 <= y0:
                     roi_results.append({"name": str(roi.get("name") or f"roi_{idx}"), "rect": [rx, ry, rw, rh], "empty": True})
                     continue
-                sub = _metrics(bgr_a[y0:y1, x0:x1], bgr_b[y0:y1, x0:x1])
+                sub = _metrics_rect(x0, y0, x1, y1)
                 sub["name"] = str(roi.get("name") or f"roi_{idx}")
                 sub["rect"] = [x0, y0, x1 - x0, y1 - y0]
                 roi_results.append(sub)
@@ -567,72 +817,151 @@ class GakuAutoToolsClient:
         activate: bool = False,
         wait_ms: int = 0,
         allow_danger: bool = False,
+        require_unique: bool = False,
+        expected_scene: str = "",
+        expected_top_screen: str = "",
+        verify_after_ms: int = 0,
+        verify_text_gone: bool = False,
+        verify_scene_change: bool = False,
     ) -> dict[str, Any]:
-        """Locate visible UI text via snapshot and tap its center (+ optional offset), blocking dangerous labels."""
+        """Locate visible UI text via snapshot, verify safety/uniqueness, tap, and optionally verify post-state."""
         query = text.strip()
         if not query:
             raise ValueError("Field 'text' must be non-empty")
 
         snap = self.ui_snapshot(filter_text=query, include_buttons=True)
+        before_scene = str(snap.get("activeScene") or "")
+        before_top = str(snap.get("topScreen") or "")
+        if expected_scene and expected_scene.lower() not in before_scene.lower():
+            return {
+                "ok": False,
+                "error": f"Precondition mismatch: expected activeScene containing {expected_scene!r}, got {before_scene!r}",
+                "activeScene": before_scene,
+                "topScreen": before_top,
+            }
+        if expected_top_screen and expected_top_screen.lower() not in before_top.lower():
+            return {
+                "ok": False,
+                "error": f"Precondition mismatch: expected topScreen containing {expected_top_screen!r}, got {before_top!r}",
+                "activeScene": before_scene,
+                "topScreen": before_top,
+            }
+
         cw = int(snap.get("clientWidth") or 0)
         ch = int(snap.get("clientHeight") or 0)
         q_low = query.lower()
 
-        candidates: list[dict[str, Any]] = []
+        exact_hits: list[dict[str, Any]] = []
+        partial_hits: list[dict[str, Any]] = []
+        seen_coords: set[tuple[str, str, int, int]] = set()
+
+        def _consider(kind: str, label: str, center: Any, path: str) -> None:
+            if not label or not isinstance(center, list) or len(center) != 2:
+                return
+            cx, cy = int(center[0]), int(center[1])
+            if cw > 0 and ch > 0 and (cx < 0 or cy < 0 or cx > cw or cy > ch):
+                return
+            lbl_norm = label.strip().lower()
+            is_exact = lbl_norm == q_low
+            if exact and not is_exact:
+                return
+            if not is_exact and q_low not in lbl_norm:
+                return
+            dedup_key = (kind, label.strip(), cx, cy)
+            if dedup_key in seen_coords:
+                return
+            seen_coords.add(dedup_key)
+            item = {
+                "kind": kind,
+                "text": label,
+                "center": [cx, cy],
+                "path": path,
+                "exactMatch": is_exact,
+            }
+            if is_exact:
+                exact_hits.append(item)
+            else:
+                partial_hits.append(item)
+
         for t in snap.get("texts") or []:
-            label = str(t.get("text") or "")
-            center = t.get("center")
-            if not label or not isinstance(center, list) or len(center) != 2:
-                continue
-            cx, cy = int(center[0]), int(center[1])
-            if cw > 0 and ch > 0 and (cx < 0 or cy < 0 or cx > cw or cy > ch):
-                continue
-            matched = (label.strip().lower() == q_low) if exact else (q_low in label.lower())
-            if matched:
-                candidates.append({"kind": "text", "text": label, "center": [cx, cy], "path": str(t.get("path") or "")})
-
+            _consider("text", str(t.get("text") or ""), t.get("center"), str(t.get("path") or ""))
         for b in snap.get("buttons") or []:
-            label = str(b.get("label") or b.get("name") or "")
-            center = b.get("center")
-            if not label or not isinstance(center, list) or len(center) != 2:
-                continue
-            cx, cy = int(center[0]), int(center[1])
-            if cw > 0 and ch > 0 and (cx < 0 or cy < 0 or cx > cw or cy > ch):
-                continue
-            matched = (label.strip().lower() == q_low) if exact else (q_low in label.lower())
-            if matched:
-                candidates.append({"kind": "button", "text": label, "center": [cx, cy], "path": str(b.get("path") or "")})
+            _consider("button", str(b.get("label") or b.get("name") or ""), b.get("center"), str(b.get("path") or ""))
 
+        candidates = exact_hits if exact_hits else partial_hits
         if not candidates:
             return {
                 "ok": False,
                 "error": f"No visible UI element matching {text!r}",
-                "activeScene": snap.get("activeScene", ""),
-                "topScreen": snap.get("topScreen", ""),
+                "activeScene": before_scene,
+                "topScreen": before_top,
+            }
+
+        if require_unique and len(candidates) > 1:
+            return {
+                "ok": False,
+                "error": f"Ambiguous UI target for {text!r} ({len(candidates)} matches); pass index or exact=True",
+                "matchCount": len(candidates),
+                "candidates": [{"text": c["text"], "kind": c["kind"], "center": c["center"]} for c in candidates[:10]],
+                "activeScene": before_scene,
+                "topScreen": before_top,
             }
 
         idx = max(0, min(len(candidates) - 1, int(index)))
         chosen = candidates[idx]
         if not allow_danger:
-            for kw in DANGER_KEYWORDS:
-                if kw in chosen["text"] or kw in chosen["path"]:
-                    raise GakuClientError(
-                        f"Blocked potentially dangerous tap on {chosen['text']!r} (matched {kw!r}); "
-                        "pass allow_danger=True only if explicitly intended."
-                    )
+            matched_danger = match_danger_label(chosen["text"], chosen["path"])
+            if matched_danger:
+                raise GakuClientError(
+                    f"Blocked potentially dangerous tap on {chosen['text']!r} (matched {matched_danger!r}); "
+                    "pass allow_danger=True only if explicitly intended."
+                )
 
         tx = int(chosen["center"][0]) + int(offset_x)
         ty = int(chosen["center"][1]) + int(offset_y)
         tap_res = self.tap(tx, ty, hold_ms=hold_ms, activate=activate, wait_ms=wait_ms)
-        return {
+
+        out: dict[str, Any] = {
             "ok": True,
-            "matched": {"text": chosen["text"], "kind": chosen["kind"], "center": chosen["center"]},
+            "matched": {"text": chosen["text"], "kind": chosen["kind"], "center": chosen["center"], "exactMatch": chosen["exactMatch"]},
             "matchCount": len(candidates),
             "tapped": {"x": tx, "y": ty, "holdMs": int(hold_ms)},
-            "activeScene": snap.get("activeScene", ""),
-            "topScreen": snap.get("topScreen", ""),
+            "activeScene": before_scene,
+            "topScreen": before_top,
             **({"waitedMs": tap_res["waitedMs"]} if "waitedMs" in tap_res else {}),
         }
+
+        should_verify = (int(verify_after_ms) > 0) or bool(verify_text_gone) or bool(verify_scene_change)
+        if should_verify:
+            settle_ms = max(0, min(5000, int(verify_after_ms) if int(verify_after_ms) > 0 else 250))
+            if settle_ms > 0:
+                time.sleep(settle_ms / 1000.0)
+            after_snap = self.ui_snapshot(filter_text="", include_buttons=True)
+            after_scene = str(after_snap.get("activeScene") or "")
+            after_top = str(after_snap.get("topScreen") or "")
+            scene_changed = (after_scene != before_scene) or (after_top != before_top)
+            still_present = False
+            for t in after_snap.get("texts") or []:
+                lbl = str(t.get("text") or "").strip().lower()
+                if (lbl == chosen["text"].strip().lower()) if chosen["exactMatch"] else (q_low in lbl):
+                    c = t.get("center")
+                    if isinstance(c, list) and len(c) == 2 and (cw <= 0 or (0 <= int(c[0]) <= cw and 0 <= int(c[1]) <= ch)):
+                        still_present = True
+                        break
+            verified = True
+            if verify_text_gone and still_present:
+                verified = False
+            if verify_scene_change and not scene_changed:
+                verified = False
+            out["ok"] = verified
+            out["verification"] = {
+                "verified": verified,
+                "sceneChanged": scene_changed,
+                "textGone": not still_present,
+                "afterScene": after_scene,
+                "afterTopScreen": after_top,
+            }
+        return out
 
     def wait_for(
         self,

@@ -543,14 +543,31 @@ namespace
             int cw = 0, ch = 0;
             state.virtualInput.GetClientSize(cw, ch);
 
-            UiSnapshot snap;
+            struct UiSnapCtx
+            {
+                Il2CppUiProbe* probe{nullptr};
+                const std::atomic<bool>* shuttingDown{nullptr};
+                int cw{0};
+                int ch{0};
+                std::string filter;
+                UiSnapshot snap;
+            };
+            auto ctx = std::make_shared<UiSnapCtx>();
+            ctx->probe = &state.uiProbe;
+            ctx->shuttingDown = &state.shuttingDown;
+            ctx->cw = cw;
+            ctx->ch = ch;
+            ctx->filter = filter;
+
             std::string mtErr;
-            const bool ran = RunOnMainThread(state.mainThread, state.shuttingDown, timeoutMs, [&]() {
-                snap = state.uiProbe.CaptureSnapshot(cw, ch, filter);
+            const bool ran = RunOnMainThread(state.mainThread, state.shuttingDown, timeoutMs, [ctx]() {
+                if (ctx->shuttingDown && ctx->shuttingDown->load(std::memory_order_acquire))
+                    return;
+                ctx->snap = ctx->probe->CaptureSnapshot(ctx->cw, ctx->ch, ctx->filter);
             }, mtErr);
             if (!ran)
                 return HttpResponse::Json(503, MakeErr(mtErr));
-            return HttpResponse::Json(200, snap.ToJson(includeButtons));
+            return HttpResponse::Json(200, ctx->snap.ToJson(includeButtons));
         }
 
         if (req.method == "POST" && req.path == "/input/tap")

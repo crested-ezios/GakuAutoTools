@@ -544,6 +544,96 @@ namespace
 
         std::printf("[PASS] PresentCapture pixel unpacking & resize\n");
     }
+
+    void TestMainThreadTimeoutAndCancellation()
+    {
+        struct Queue
+        {
+            std::mutex m;
+            std::deque<std::pair<GakuTaskFn, void*>> tasks;
+        } q;
+
+        GakuMainThreadService mt{};
+        mt.abiVersion = GAKU_SERVICE_VERSION;
+        mt.structSize = sizeof(mt);
+        mt.context = &q;
+        mt.enqueue = [](void* ctx, GakuTaskFn cb, void* userData) -> GakuStatus {
+            auto* queue = static_cast<Queue*>(ctx);
+            std::lock_guard<std::mutex> lock(queue->m);
+            queue->tasks.emplace_back(cb, userData);
+            return GAKU_OK;
+        };
+        mt.isMainThread = [](void*) -> uint32_t { return 0u; };
+
+        std::atomic<bool> shuttingDown{false};
+
+        // 1. Timeout before queued task starts -> CancelledBeforeRun, and later Drain() skips fn()
+        auto ranFlag = std::make_shared<std::atomic<int>>(0);
+        std::string err;
+        GakuAutoTools::MainThreadRunStatus status = GakuAutoTools::MainThreadRunStatus::Completed;
+        const bool ok1 = GakuAutoTools::RunOnMainThread(
+            mt, shuttingDown, 40u,
+            [ranFlag]() { ranFlag->fetch_add(1, std::memory_order_relaxed); },
+            err, &status);
+        assert(!ok1);
+        assert(status == GakuAutoTools::MainThreadRunStatus::CancelledBeforeRun);
+        assert(err.find("cancelled") != std::string::npos);
+
+        // Drain the stale queued task: trampoline must observe Cancelled and skip callback.
+        {
+            std::pair<GakuTaskFn, void*> item{nullptr, nullptr};
+            {
+                std::lock_guard<std::mutex> lock(q.m);
+                assert(q.tasks.size() == 1u);
+                item = q.tasks.front();
+                q.tasks.pop_front();
+            }
+            item.first(item.second);
+        }
+        assert(ranFlag->load(std::memory_order_acquire) == 0);
+
+        // 2. Task starts Running on main thread, caller times out cleanly without UAF on shared result
+        auto sharedOut = std::make_shared<std::atomic<int>>(0);
+        auto started = std::make_shared<std::atomic<bool>>(false);
+        std::thread fakeMain([&]() {
+            for (int i = 0; i < 100; ++i)
+            {
+                std::pair<GakuTaskFn, void*> item{nullptr, nullptr};
+                {
+                    std::lock_guard<std::mutex> lock(q.m);
+                    if (!q.tasks.empty())
+                    {
+                        item = q.tasks.front();
+                        q.tasks.pop_front();
+                    }
+                }
+                if (item.first)
+                {
+                    item.first(item.second);
+                    return;
+                }
+                Sleep(2);
+            }
+        });
+
+        std::string err2;
+        GakuAutoTools::MainThreadRunStatus status2 = GakuAutoTools::MainThreadRunStatus::Completed;
+        const bool ok2 = GakuAutoTools::RunOnMainThread(
+            mt, shuttingDown, 35u,
+            [started, sharedOut]() {
+                started->store(true, std::memory_order_release);
+                Sleep(100);
+                sharedOut->store(42, std::memory_order_release);
+            },
+            err2, &status2);
+        assert(!ok2);
+        assert(started->load(std::memory_order_acquire));
+        assert(status2 == GakuAutoTools::MainThreadRunStatus::TimedOutWhileRunning);
+        fakeMain.join();
+        assert(sharedOut->load(std::memory_order_acquire) == 42);
+
+        std::printf("[PASS] MainThread timeout cancellation & safe late completion\n");
+    }
 }
 
 int main()
@@ -553,6 +643,7 @@ int main()
 
     TestToolRegistryDirect();
     TestPresentCapturePixelsAndResize();
+    TestMainThreadTimeoutAndCancellation();
 
     const uint16_t testPort = 17199;
     SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_PORT", L"17199");

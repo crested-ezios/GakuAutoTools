@@ -19,27 +19,26 @@ from client import (  # noqa: E402
     GakuOfflineError,
     compact_ui_snapshot,
     configure_gakuloader_profile,
+    discover_game_paths,
     read_log_tail,
 )
 
 DEFAULT_CAPTURE_DIR = Path(
     os.environ.get("GAKU_AUTOTOOLS_CAPTURES", str(HERE.parent / "captures"))
 )
-DEFAULT_INI_PATH = Path(
-    os.environ.get("GAKU_LOADER_INI", r"F:\Games\gakumas\GakuLoader\Configs\gakuloader.ini")
-)
-DEFAULT_LOG_PATH = Path(
-    os.environ.get("GAKU_LOADER_LOG", r"F:\Games\gakumas\GakuLoader\Logs\gakuloader.log")
-)
-DEFAULT_LAUNCHER = Path(
-    os.environ.get("GAKU_LAUNCHER_PATH", r"F:\Games\gakumas\gakumas (bypass DMM).lnk")
-)
+
+
+def _resolved_paths(client: GakuAutoToolsClient | None = None) -> dict[str, str]:
+    return discover_game_paths(client)
+
 
 _REGISTRY_TO_MCP_ALIASES: dict[str, str] = {
     "screenshot.capture_3d": "gaku_screenshot_3d",
 }
 
 _DYNAMIC_TOOL_MAP: dict[str, str] = {}
+_LAST_ADVERTISED_DYNAMIC_NAMES: frozenset[str] | None = None
+_LAST_KNOWN_ONLINE: bool | None = None
 
 
 def registry_name_to_mcp_name(reg_name: str) -> str:
@@ -115,7 +114,7 @@ def _static_tool_defs() -> list[dict[str, Any]]:
         },
         {
             "name": "gaku_tap_text",
-            "description": "Find a visible UI element by text and tap its center (+ optional offset, e.g. offset_y=-35 for grid icons), blocking dangerous jewel/retire labels by default.",
+            "description": "Find a visible UI element by text and tap its center (+ optional offset, e.g. offset_y=-35 for grid icons), blocking destructive labels and supporting exact/unique/post-tap verification.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -128,6 +127,12 @@ def _static_tool_defs() -> list[dict[str, Any]]:
                     "activate": {"type": "boolean", "default": False},
                     "wait_ms": {"type": "integer", "default": 0},
                     "allow_danger": {"type": "boolean", "default": False},
+                    "require_unique": {"type": "boolean", "default": False},
+                    "expected_scene": {"type": "string", "default": ""},
+                    "expected_top_screen": {"type": "string", "default": ""},
+                    "verify_after_ms": {"type": "integer", "default": 0},
+                    "verify_text_gone": {"type": "boolean", "default": False},
+                    "verify_scene_change": {"type": "boolean", "default": False},
                 },
                 "required": ["text"],
             },
@@ -315,26 +320,54 @@ def _refresh_dynamic_tools(client: GakuAutoToolsClient) -> list[dict[str, Any]]:
 
 
 def _tool_defs(client: GakuAutoToolsClient | None = None) -> list[dict[str, Any]]:
+    global _LAST_ADVERTISED_DYNAMIC_NAMES, _LAST_KNOWN_ONLINE
     tools = list(_static_tool_defs())
     if client is None:
         return tools
     try:
         tools.extend(_refresh_dynamic_tools(client))
+        _LAST_KNOWN_ONLINE = True
     except GakuClientError:
-        pass
+        _DYNAMIC_TOOL_MAP.clear()
+        _LAST_KNOWN_ONLINE = False
+    _LAST_ADVERTISED_DYNAMIC_NAMES = frozenset(_DYNAMIC_TOOL_MAP.keys())
     return tools
+
+
+def maybe_tools_list_changed_notification(client: GakuAutoToolsClient) -> dict[str, Any] | None:
+    """Refresh dynamic registry and return notifications/tools/list_changed when exposed tool names change."""
+    global _LAST_ADVERTISED_DYNAMIC_NAMES, _LAST_KNOWN_ONLINE
+    if _LAST_ADVERTISED_DYNAMIC_NAMES is None:
+        return None
+    try:
+        _refresh_dynamic_tools(client)
+        _LAST_KNOWN_ONLINE = True
+        current = frozenset(_DYNAMIC_TOOL_MAP.keys())
+    except GakuClientError:
+        _DYNAMIC_TOOL_MAP.clear()
+        _LAST_KNOWN_ONLINE = False
+        current = frozenset()
+    if current != _LAST_ADVERTISED_DYNAMIC_NAMES:
+        _LAST_ADVERTISED_DYNAMIC_NAMES = current
+        return {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+    return None
 
 
 def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
     a = args or {}
     try:
         if name == "gaku_launch_game":
+            paths = _resolved_paths(client)
             profile_res = None
             if profile := a.get("profile"):
-                ini_path = Path(a.get("ini_path") or DEFAULT_INI_PATH)
-                profile_res = configure_gakuloader_profile(ini_path, str(profile))
-            target = Path(a.get("target_path") or DEFAULT_LAUNCHER)
-            res = client.launch_game(target, wait_s=float(a.get("wait_s", 60.0)))
+                raw_ini = str(a.get("ini_path") or paths.get("iniPath") or "").strip()
+                if not raw_ini:
+                    return {"ok": False, "error": "GakuLoader ini_path not found; set GAKU_LOADER_INI or pass ini_path"}, True
+                profile_res = configure_gakuloader_profile(Path(raw_ini), str(profile))
+            raw_target = str(a.get("target_path") or paths.get("launcherPath") or "").strip()
+            if not raw_target:
+                return {"ok": False, "error": "Game launcher not found; set GAKU_LAUNCHER_PATH / GAKU_GAME_ROOT or pass target_path"}, True
+            res = client.launch_game(Path(raw_target), wait_s=float(a.get("wait_s", 60.0)))
             if profile_res is not None:
                 res["profile"] = profile_res
             return res, not bool(res.get("ok"))
@@ -349,15 +382,20 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
 
         if name == "gaku_status":
             st = client.status()
-            st.setdefault(
-                "defaults",
-                {
-                    "iniPath": str(DEFAULT_INI_PATH),
-                    "logPath": str(DEFAULT_LOG_PATH),
-                    "launcherPath": str(DEFAULT_LAUNCHER),
-                    "captureDir": str(DEFAULT_CAPTURE_DIR),
-                },
-            )
+            paths = _resolved_paths(None)
+            live_paths = st.get("paths") if isinstance(st.get("paths"), dict) else {}
+            merged = {**paths, **{k: v for k, v in live_paths.items() if v}}
+            if not merged.get("iniPath") and merged.get("localRoot"):
+                merged["iniPath"] = str(Path(merged["localRoot"]) / "Configs" / "gakuloader.ini")
+            if not merged.get("logPath") and merged.get("localRoot"):
+                merged["logPath"] = str(Path(merged["localRoot"]) / "Logs" / "gakuloader.log")
+            if not merged.get("launcherPath") and merged.get("gameRoot"):
+                for fname in ("gakumas (bypass DMM).lnk", "gakumas.exe"):
+                    cand = Path(merged["gameRoot"]) / fname
+                    if cand.exists():
+                        merged["launcherPath"] = str(cand)
+                        break
+            st.setdefault("defaults", merged)
             return st, False
 
         if name == "gaku_ui_snapshot":
@@ -397,6 +435,12 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
                 activate=bool(a.get("activate", False)),
                 wait_ms=int(a.get("wait_ms", 0)),
                 allow_danger=bool(a.get("allow_danger", False)),
+                require_unique=bool(a.get("require_unique", False)),
+                expected_scene=str(a.get("expected_scene", "")),
+                expected_top_screen=str(a.get("expected_top_screen", "")),
+                verify_after_ms=int(a.get("verify_after_ms", 0)),
+                verify_text_gone=bool(a.get("verify_text_gone", False)),
+                verify_scene_change=bool(a.get("verify_scene_change", False)),
             )
             return res, not bool(res.get("ok"))
 
@@ -437,7 +481,7 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
             return client.fit_window(), False
 
         if name == "gaku_capture_window":
-            out_dir = Path(a.get("output_dir") or DEFAULT_CAPTURE_DIR)
+            out_dir = Path(a.get("output_dir") or _resolved_paths(client).get("captureDir") or DEFAULT_CAPTURE_DIR)
             return client.save_window_png(
                 out_dir,
                 name=a.get("name"),
@@ -445,7 +489,7 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
             ), False
 
         if name == "gaku_capture_diff":
-            out_dir = Path(a.get("output_dir") or DEFAULT_CAPTURE_DIR)
+            out_dir = Path(a.get("output_dir") or _resolved_paths(client).get("captureDir") or DEFAULT_CAPTURE_DIR)
             return client.capture_diff(
                 delay_ms=int(a.get("delay_ms", 1000)),
                 threshold=int(a.get("threshold", 10)),
@@ -457,9 +501,11 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
             ), False
 
         if name == "gaku_log_tail":
-            log_path = Path(a.get("log_path") or DEFAULT_LOG_PATH)
+            raw_log = str(a.get("log_path") or _resolved_paths(client).get("logPath") or "").strip()
+            if not raw_log:
+                return {"ok": False, "error": "GakuLoader log_path not found; set GAKU_LOADER_LOG or pass log_path"}, True
             res = read_log_tail(
-                log_path,
+                Path(raw_log),
                 lines=int(a.get("lines", 40)),
                 pattern=str(a.get("pattern", "")),
             )
@@ -502,14 +548,15 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
         return {"ok": False, "state": "internal_error", "error": f"{type(e).__name__}: {e}"}, True
 
 
-def handle_rpc(client: GakuAutoToolsClient, msg: dict[str, Any]) -> dict[str, Any] | None:
+def handle_rpc_ex(client: GakuAutoToolsClient, msg: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    global _LAST_KNOWN_ONLINE
     method = msg.get("method")
     msg_id = msg.get("id")
     params = msg.get("params") or {}
 
     # Notifications have no id
     if msg_id is None:
-        return None
+        return None, []
 
     if method == "initialize":
         proto = params.get("protocolVersion") or "2024-11-05"
@@ -521,18 +568,33 @@ def handle_rpc(client: GakuAutoToolsClient, msg: dict[str, Any]) -> dict[str, An
                 "capabilities": {"tools": {"listChanged": True}},
                 "serverInfo": {"name": "gaku-autotools", "version": "0.2.0"},
             },
-        }
+        }, []
 
     if method == "ping":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}, []
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": _tool_defs(client)}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": _tool_defs(client)}}, []
 
     if method == "tools/call":
         tname = str(params.get("name", ""))
         targs = params.get("arguments")
+        prev_online = _LAST_KNOWN_ONLINE
         payload, is_err = dispatch_tool(client, tname, targs if isinstance(targs, dict) else {})
+        now_offline = bool(is_err and isinstance(payload, dict) and payload.get("state") == "game_not_running")
+        if now_offline:
+            _LAST_KNOWN_ONLINE = False
+        elif not is_err:
+            _LAST_KNOWN_ONLINE = True
+        notifs: list[dict[str, Any]] = []
+        should_probe = (
+            tname in ("gaku_launch_game", "gaku_stop_game", "gaku_status", "gaku_tools")
+            or (prev_online is not None and prev_online != (not now_offline))
+        )
+        if should_probe:
+            note = maybe_tools_list_changed_notification(client)
+            if note is not None:
+                notifs.append(note)
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -540,13 +602,18 @@ def handle_rpc(client: GakuAutoToolsClient, msg: dict[str, Any]) -> dict[str, An
                 "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
                 "isError": is_err,
             },
-        }
+        }, notifs
 
     return {
         "jsonrpc": "2.0",
         "id": msg_id,
         "error": {"code": -32601, "message": f"Method not found: {method}"},
-    }
+    }, []
+
+
+def handle_rpc(client: GakuAutoToolsClient, msg: dict[str, Any]) -> dict[str, Any] | None:
+    resp, _ = handle_rpc_ex(client, msg)
+    return resp
 
 
 def _read_message(stream) -> tuple[dict[str, Any] | None, str]:
@@ -595,9 +662,11 @@ def main() -> int:
             continue
         if msg is None:
             break
-        resp = handle_rpc(client, msg)
+        resp, notifs = handle_rpc_ex(client, msg)
         if resp is not None:
             _write_message(out_stream, resp, framing)
+        for note in notifs:
+            _write_message(out_stream, note, framing)
     return 0
 
 

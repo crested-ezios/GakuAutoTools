@@ -216,6 +216,60 @@ def _make_handler(state: _MockState):
                         "rect": [50, 300, 200, 30],
                         "center": [150, 315],
                     },
+                    {
+                        "kind": "tmp_text",
+                        "text": "清除全部缓存",
+                        "name": "ClearCacheAll",
+                        "path": "Canvas/Menu/ClearCache",
+                        "hasRect": True,
+                        "rect": [50, 350, 120, 30],
+                        "center": [110, 365],
+                    },
+                    {
+                        "kind": "tmp_text",
+                        "text": "删除本地数据",
+                        "name": "DeleteLocal",
+                        "path": "Canvas/Menu/DeleteData",
+                        "hasRect": True,
+                        "rect": [50, 390, 120, 30],
+                        "center": [110, 405],
+                    },
+                    {
+                        "kind": "tmp_text",
+                        "text": "将拍摄准备内容全部随机设置。确定吗？",
+                        "name": "ConfirmBody",
+                        "path": "Canvas/Modal/Body",
+                        "hasRect": True,
+                        "rect": [120, 200, 300, 40],
+                        "center": [270, 220],
+                    },
+                    {
+                        "kind": "tmp_text",
+                        "text": "确定",
+                        "name": "ConfirmBtn",
+                        "path": "Canvas/Modal/ConfirmButton/Text",
+                        "hasRect": True,
+                        "rect": [250, 430, 80, 36],
+                        "center": [290, 448],
+                    },
+                    {
+                        "kind": "tmp_text",
+                        "text": "菜单",
+                        "name": "MenuA",
+                        "path": "Canvas/Bottom/MenuText",
+                        "hasRect": True,
+                        "rect": [420, 900, 40, 24],
+                        "center": [440, 912],
+                    },
+                    {
+                        "kind": "tmp_text",
+                        "text": "菜单",
+                        "name": "MenuB",
+                        "path": "Canvas/Dialog/MenuText",
+                        "hasRect": True,
+                        "rect": [200, 400, 60, 28],
+                        "center": [230, 414],
+                    },
                 ]
                 if flt:
                     texts = [t for t in texts if flt.lower() in t["text"].lower()]
@@ -287,6 +341,8 @@ def _make_handler(state: _MockState):
 class GakuAutoToolsPythonTests(unittest.TestCase):
     def setUp(self) -> None:
         gaku_mcp_server._DYNAMIC_TOOL_MAP.clear()
+        gaku_mcp_server._LAST_ADVERTISED_DYNAMIC_NAMES = None
+        gaku_mcp_server._LAST_KNOWN_ONLINE = None
         self.state = _MockState()
         self.srv = HTTPServer(("127.0.0.1", 0), _make_handler(self.state))
         self.port = self.srv.server_address[1]
@@ -571,6 +627,107 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
             log_payload = json.loads(log_resp["result"]["content"][0]["text"])
             self.assertEqual(log_payload["returnedLines"], 1)
             self.assertIn("built=1", log_payload["lines"][0])
+
+    def test_zero_dependency_stdlib_fallback_and_list_changed(self) -> None:
+        # 1. Verify bare stdlib execution with numpy, PIL, and cv2 explicitly blocked via meta_path
+        with tempfile.TemporaryDirectory() as tmp:
+            script = (
+                "import builtins, json, os, sys\n"
+                "from pathlib import Path\n"
+                "class _Blocker:\n"
+                "    def find_spec(self, fullname, path=None, target=None):\n"
+                "        root = fullname.split('.')[0]\n"
+                "        if root in ('numpy', 'PIL', 'cv2'):\n"
+                "            raise ImportError(f'blocked {fullname}')\n"
+                "        return None\n"
+                "sys.meta_path.insert(0, _Blocker())\n"
+                f"sys.path.insert(0, {str(HERE)!r})\n"
+                "import client, gaku_mcp_server\n"
+                "c = client.GakuAutoToolsClient()\n"
+                "cap = gaku_mcp_server.handle_rpc(c, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', "
+                f"'params': {{'name': 'gaku_capture_window', 'arguments': {{'output_dir': {tmp!r}, 'name': 'stdlib.png', 'method': 'present'}}}}}})\n"
+                "diff = gaku_mcp_server.handle_rpc(c, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', "
+                "'params': {'name': 'gaku_capture_diff', 'arguments': {'delay_ms': 0, 'threshold': 10, 'method': 'present', "
+                "'rois': [{'name': 'left', 'rect': [0, 0, 2, 2]}, {'name': 'right', 'rect': [2, 0, 2, 2]}]}}})\n"
+                "print(json.dumps({'cap': json.loads(cap['result']['content'][0]['text']), 'diff': json.loads(diff['result']['content'][0]['text'])}))\n"
+            )
+            env = dict(os.environ)
+            env["GAKU_AUTOTOOLS_URL"] = f"http://127.0.0.1:{self.port}"
+            env["GAKU_AUTOTOOLS_TOKEN"] = "test-tok"
+            res = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            out = json.loads(res.stdout.strip())
+            png_path = Path(out["cap"]["path"])
+            self.assertTrue(png_path.is_file())
+            self.assertTrue(png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertTrue(out["diff"]["rois"][0]["identical"])
+            self.assertEqual(out["diff"]["rois"][1]["maxAbsDiff"], 25)
+            self.assertEqual(out["diff"]["rois"][1]["gtThresholdPct"], 100.0)
+
+        # 2. Verify notifications/tools/list_changed emitted when dynamic tool set changes across calls
+        saved_tools = list(self.state.dynamic_tools)
+        self.state.dynamic_tools = [t for t in saved_tools if not t["name"].startswith("motion.")]
+        env = dict(os.environ)
+        env["GAKU_AUTOTOOLS_URL"] = f"http://127.0.0.1:{self.port}"
+        env["GAKU_AUTOTOOLS_TOKEN"] = "test-tok"
+        proc = subprocess.Popen(
+            [sys.executable, str(HERE / "gaku_mcp_server.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        assert proc.stdin and proc.stdout
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n").encode("utf-8"))
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        _init_line = json.loads(proc.stdout.readline().decode("utf-8"))
+        _list_line = json.loads(proc.stdout.readline().decode("utf-8"))
+        self.assertFalse(any(t["name"] == "gaku_motion_load" for t in _list_line["result"]["tools"]))
+
+        # Simulate plugin registering motion tools after MCP client initialized
+        self.state.dynamic_tools = saved_tools
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gaku_status", "arguments": {}}}) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        _status_line = json.loads(proc.stdout.readline().decode("utf-8"))
+        notif_line = json.loads(proc.stdout.readline().decode("utf-8"))
+        self.assertEqual(notif_line.get("method"), "notifications/tools/list_changed")
+        proc.stdin.close()
+        proc.wait(timeout=5)
+
+    def test_hardened_tap_text_safety_uniqueness_and_verification(self) -> None:
+        # 1. Covers extended danger labels (清除全部缓存, 删除本地数据)
+        for label in ("清除全部缓存", "删除本地数据"):
+            with self.assertRaises(GakuProtocolError if False else Exception) as ctx:
+                self.client.tap_text(label)
+            self.assertIn("Blocked", str(ctx.exception))
+
+        # 2. Exact match '确定' wins over body text '将拍摄准备内容全部随机设置。确定吗？'
+        res_exact = self.client.tap_text("确定")
+        self.assertTrue(res_exact["ok"])
+        self.assertEqual(res_exact["matched"]["text"], "确定")
+        self.assertEqual((self.state.taps[-1]["x"], self.state.taps[-1]["y"]), (290, 448))
+
+        # 3. Ambiguous multi-match rejected cleanly when require_unique=True
+        amb = self.client.tap_text("菜单", require_unique=True)
+        self.assertFalse(amb["ok"])
+        self.assertEqual(amb["matchCount"], 2)
+        self.assertIn("Ambiguous", amb["error"])
+
+        # 4. Precondition mismatch rejects without tapping
+        pre_count = len(self.state.taps)
+        pre_fail = self.client.tap_text("确定", expected_scene="Photography")
+        self.assertFalse(pre_fail["ok"])
+        self.assertIn("Precondition mismatch", pre_fail["error"])
+        self.assertEqual(len(self.state.taps), pre_count)
+
+        # 5. Post-tap verification reports verification state cleanly
+        ver_ok = self.client.tap_text("确定", verify_after_ms=10, verify_text_gone=False)
+        self.assertTrue(ver_ok["ok"])
+        self.assertTrue(ver_ok["verification"]["verified"])
+        ver_fail = self.client.tap_text("确定", verify_after_ms=10, verify_text_gone=True)
+        self.assertFalse(ver_fail["ok"])
+        self.assertFalse(ver_fail["verification"]["textGone"])
 
 
 if __name__ == "__main__":

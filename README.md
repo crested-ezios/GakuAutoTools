@@ -10,14 +10,16 @@
    - 支持进程内 `fit_window` / `resize`（9:16 自适应工作区，范围 `540x960` ~ `1080x1920`）与 `input_guard` 开关。
 2. **只读 UI 树探针 (`Il2CppUiProbe.hpp`)**：
    - 不和 `GakuLocalify` 抢文本 setter Hook，在 Unity 主线程按需通过 `Transform` 树遍历当前激活 `Canvas`，读取可见 `TMP_Text` / `UnityEngine.UI.Text` / `Selectable` 的文本、节点路径、可交互状态及客户端矩形坐标（SEH POD 隔离，无数组元素解引用风险）。
-3. **同生态服务桥接 (`ServiceBridge.hpp`)**：
-   - 惰性查询 `GakuMotion`（`control/v0`、`actor/v1`、`clock/v1`、`scene-nodes/v1`、`Physics/Face` 诊断）和 `ScreenshotManager`（`screenshotmanager.capture/v1` 的 3D 文件截图与 `armPresentCapture`/`consumePresentCapture` BackBuffer 截帧）。
-   - 未加载 `GakuMotion.dll` 或 `ScreenshotManager.dll`（例如纯日文 `hiro` 自动化模式）时优雅降级。
+3. **插件注册中心与可选底座解耦 (`ToolRegistry.hpp` / `gakuautotools.registry/v1` / `PresentCapture.hpp`)**：
+   - 底座自身零业务头文件耦合，对外提供 `gakuautotools.registry/v1` 服务；`GakuMotion`、`ScreenshotManager`、`VideoExporter` 启动后惰性注册各自的 JSON 工具（`motion.*`、`diag.*`、`screenshot.*`、`video.*`）。
+   - 未加载 `ScreenshotManager` 时，请求 `/frame.raw` 会懒加载自身 `IDXGISwapChain::Present` BackBuffer 抓帧（`PresentCapture.hpp`）；已加载时委托给 `ScreenshotManager` 的 `GakuAutoToolsFrameProviderV1`，避免双重 Hook 冲突。
+   - `MainThread.hpp` 对主线程任务使用原子状态机取消与 `shared_ptr` 持有参数/返回值，超时后待执行任务自动跳过且不会发生悬垂引用。
+   - 注：面向普通玩家的 All-in-One 整合包保持不包含 `GakuAutoTools.dll`，创作者与测试者单独部署本插件即可。
 4. **本地 HTTP 服务 (`HttpServer.hpp`)**：
    - 仅监听 `127.0.0.1`（默认端口 `17170`，可用 `GAKU_AUTOTOOLS_PORT` / `Configs/gaku.autotools/config.json` 覆盖，可选 `X-Gaku-Token`）。
-5. **进程外 Python 客户端 / MCP Server / M0 探针 (`python/`)**：
-   - `python/client.py`：HTTP 客户端 + `maafw`/`GDI` 2D 抓图兜底 + `gakuloader.ini` 配置切换（`debug` / `hiro`）+ 游戏拉起。
-   - `python/gaku_mcp_server.py`：零第三方依赖的标准 stdio MCP Server，截图仅返回落盘 PNG 路径。
+5. **零第三方依赖 Python 客户端 / MCP Server / M0 探针 (`python/`)**：
+   - `python/client.py`：纯标准库 HTTP 客户端（含纯 Python PNG 编码与像素差分，`numpy`/`Pillow`/`cv2` 存在时自动加速，缺包也能运行）+ `maafw`/`GDI` 2D 抓图兜底 + `gakuloader.ini` 配置切换 + 环境变量/实机状态动态路径发现（`GAKU_GAME_ROOT`、`GAKU_LOADER_ROOT`、`GAKU_LOADER_INI`、`GAKU_LOADER_LOG`、`GAKU_LAUNCHER_PATH`、`GAKU_AUTOTOOLS_CAPTURES`）。
+   - `python/gaku_mcp_server.py`：真·零第三方依赖的标准 stdio MCP Server，通过 `/tools` 动态发现插件工具，支持 `notifications/tools/list_changed` 变更通知，截图仅返回落盘 PNG 路径。
    - `python/probe_m0.py`：M0 实机验证 CLI。
 
 ## 构建与测试

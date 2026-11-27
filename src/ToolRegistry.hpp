@@ -325,28 +325,35 @@ namespace GakuAutoTools
                 return false;
             }
 
-            const std::string& effectiveArgs = argsJson.empty() ? std::string("{}") : argsJson;
-            GakuStatus invokeStatus = GAKU_E_INTERNAL;
-            std::string rawResp;
-            std::string invokeErr;
+            struct InvokeCtx
+            {
+                ToolEntry tool;
+                std::string argsJson;
+                GakuStatus status{GAKU_E_INTERNAL};
+                std::string rawResp;
+                std::string err;
+            };
+            auto ctx = std::make_shared<InvokeCtx>();
+            ctx->tool = std::move(tool);
+            ctx->argsJson = argsJson.empty() ? std::string("{}") : argsJson;
 
-            auto runInvoke = [&]() {
+            auto runInvoke = [ctx]() {
                 std::vector<char> buf(kInitialResponseBytes, '\0');
                 for (int attempt = 0; attempt < 8; ++attempt)
                 {
                     uint32_t required = 0;
-                    const GakuStatus st = tool.invoke(
-                        tool.userData,
-                        effectiveArgs.c_str(),
+                    const GakuStatus st = ctx->tool.invoke(
+                        ctx->tool.userData,
+                        ctx->argsJson.c_str(),
                         static_cast<uint32_t>(buf.size()),
                         buf.data(),
                         &required);
                     if (st == GAKU_OK)
                     {
                         buf.back() = '\0';
-                        rawResp = buf.data();
-                        if (rawResp.empty()) rawResp = "{}";
-                        invokeStatus = GAKU_OK;
+                        ctx->rawResp = buf.data();
+                        if (ctx->rawResp.empty()) ctx->rawResp = "{}";
+                        ctx->status = GAKU_OK;
                         return;
                     }
                     if (st == GAKU_E_SIZE)
@@ -356,23 +363,23 @@ namespace GakuAutoTools
                             : (buf.size() * 2u);
                         if (nextCap > kMaxResponseBytes)
                         {
-                            invokeStatus = GAKU_E_SIZE;
-                            invokeErr = "Tool response exceeds 4MB limit";
+                            ctx->status = GAKU_E_SIZE;
+                            ctx->err = "Tool response exceeds 4MB limit";
                             return;
                         }
                         buf.assign(nextCap, '\0');
                         continue;
                     }
                     buf.back() = '\0';
-                    rawResp = buf.data();
-                    invokeStatus = st;
+                    ctx->rawResp = buf.data();
+                    ctx->status = st;
                     return;
                 }
-                invokeStatus = GAKU_E_SIZE;
-                invokeErr = "Tool response buffer retry limit exceeded";
+                ctx->status = GAKU_E_SIZE;
+                ctx->err = "Tool response buffer retry limit exceeded";
             };
 
-            if (tool.executionThread == GAKU_AUTOTOOLS_THREAD_MAIN)
+            if (ctx->tool.executionThread == GAKU_AUTOTOOLS_THREAD_MAIN)
             {
                 std::string mtErr;
                 if (!RunOnMainThread(mainThread_, shuttingDown_, kMainThreadTimeoutMs, runInvoke, mtErr))
@@ -387,31 +394,31 @@ namespace GakuAutoTools
                 runInvoke();
             }
 
-            if (invokeStatus == GAKU_OK)
+            if (ctx->status == GAKU_OK)
             {
                 outHttpStatus = 200;
-                outResponseJson = std::move(rawResp);
+                outResponseJson = std::move(ctx->rawResp);
                 return true;
             }
 
-            if (invokeStatus == GAKU_E_INVALID_ARGUMENT) outHttpStatus = 400;
-            else if (invokeStatus == GAKU_E_UNAVAILABLE || invokeStatus == GAKU_E_SHUTTING_DOWN) outHttpStatus = 503;
+            if (ctx->status == GAKU_E_INVALID_ARGUMENT) outHttpStatus = 400;
+            else if (ctx->status == GAKU_E_UNAVAILABLE || ctx->status == GAKU_E_SHUTTING_DOWN) outHttpStatus = 503;
             else outHttpStatus = 500;
 
-            if (!rawResp.empty())
+            if (!ctx->rawResp.empty())
             {
                 GakuMotion::jsonlite::Value parsed;
                 std::string parseErr;
-                if (GakuMotion::jsonlite::ParseText(rawResp, parsed, parseErr) && parsed.IsObject())
+                if (GakuMotion::jsonlite::ParseText(ctx->rawResp, parsed, parseErr) && parsed.IsObject())
                 {
-                    outResponseJson = std::move(rawResp);
+                    outResponseJson = std::move(ctx->rawResp);
                     return false;
                 }
             }
 
-            outResponseJson = MakeErrJson(!invokeErr.empty()
-                ? invokeErr
-                : ("Tool '" + name + "' failed with status=" + std::to_string(invokeStatus)));
+            outResponseJson = MakeErrJson(!ctx->err.empty()
+                ? ctx->err
+                : ("Tool '" + name + "' failed with status=" + std::to_string(ctx->status)));
             return false;
         }
 
