@@ -666,22 +666,71 @@ class GakuAutoToolsClient:
             img = BgrFrame(w, h, raw)
         return img, hdrs
 
-    def capture_window_bgr(self, *, method: str = "auto", hwnd: int | None = None) -> tuple[Any, str]:
+    def _read_motion_context_snapshot(self) -> dict[str, Any]:
+        ctx: dict[str, Any] = {}
+        for tool_name, key in (("motion.status", "motionStatus"), ("diag.physics", "physics")):
+            try:
+                ctx[key] = self.call_tool(tool_name, {})
+            except GakuClientError as e:
+                ctx[key] = {"available": False, "error": str(e)}
+        return ctx
+
+    def capture_window_frame(self, *, method: str = "auto", hwnd: int | None = None) -> tuple[Any, dict[str, Any]]:
         m = method.strip().lower()
+        captured_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if m in ("auto", "present"):
             try:
-                img, _ = self.frame_bgr()
-                return img, "present"
+                img, hdrs = self.frame_bgr()
+                w, h, _ = _unpack_bgr(img)
+                raw_uf = str(hdrs.get("x-unity-frame", "")).strip()
+                unity_frame = int(raw_uf) if raw_uf.isdigit() else None
+                frame_source = str(hdrs.get("x-frame-source") or "present").strip()
+                return img, {
+                    "methodRequested": m,
+                    "backend": "present",
+                    "frameSource": frame_source,
+                    "unityFrame": unity_frame,
+                    "width": w,
+                    "height": h,
+                    "format": str(hdrs.get("x-frame-format") or "bgr24"),
+                    "capturedAtUtc": captured_utc,
+                }
             except GakuClientError:
                 if m == "present":
                     raise
         if m in ("auto", "maafw"):
             try:
-                return grab_window_maafw_bgr(hwnd=hwnd), "maafw"
+                img = grab_window_maafw_bgr(hwnd=hwnd)
+                w, h, _ = _unpack_bgr(img)
+                return img, {
+                    "methodRequested": m,
+                    "backend": "maafw",
+                    "frameSource": "maafw",
+                    "unityFrame": None,
+                    "width": w,
+                    "height": h,
+                    "format": "bgr24",
+                    "capturedAtUtc": captured_utc,
+                }
             except Exception:
                 if m == "maafw":
                     raise
-        return grab_window_gdi_bgr(hwnd=hwnd), "gdi"
+        img = grab_window_gdi_bgr(hwnd=hwnd)
+        w, h, _ = _unpack_bgr(img)
+        return img, {
+            "methodRequested": m,
+            "backend": "gdi",
+            "frameSource": "gdi",
+            "unityFrame": None,
+            "width": w,
+            "height": h,
+            "format": "bgr24",
+            "capturedAtUtc": captured_utc,
+        }
+
+    def capture_window_bgr(self, *, method: str = "auto", hwnd: int | None = None) -> tuple[Any, str]:
+        img, meta = self.capture_window_frame(method=method, hwnd=hwnd)
+        return img, str(meta["backend"])
 
     def save_window_png(
         self,
@@ -691,13 +740,20 @@ class GakuAutoToolsClient:
         method: str = "auto",
         hwnd: int | None = None,
     ) -> dict[str, Any]:
-        bgr, source = self.capture_window_bgr(method=method, hwnd=hwnd)
+        bgr, meta = self.capture_window_frame(method=method, hwnd=hwnd)
         fname = name or f"window_{int(time.time() * 1000)}.png"
         if not fname.lower().endswith(".png"):
             fname += ".png"
         out_path = save_bgr_png(bgr, Path(output_dir) / fname)
-        w, h, _ = _unpack_bgr(bgr)
-        return {"ok": True, "path": str(out_path), "width": w, "height": h, "source": source}
+        return {
+            "ok": True,
+            "path": str(out_path),
+            "width": int(meta["width"]),
+            "height": int(meta["height"]),
+            "source": str(meta["backend"]),
+            "frameSource": str(meta["frameSource"]),
+            "unityFrame": meta["unityFrame"],
+        }
 
     def capture_diff(
         self,
@@ -709,13 +765,28 @@ class GakuAutoToolsClient:
         save_images: bool = False,
         output_dir: str | Path | None = None,
         name_prefix: str = "diff",
+        require_same_source: bool = False,
+        include_motion_context: bool = False,
     ) -> dict[str, Any]:
-        """Capture two frames separated by delay_ms and compute pixel-diff stats (no images saved by default)."""
-        bgr_a, src_a = self.capture_window_bgr(method=method)
+        """Capture two frames separated by delay_ms and compute pixel-diff stats (preserving frame provenance metadata)."""
+        mc_before = self._read_motion_context_snapshot() if include_motion_context else None
+        bgr_a, meta_a = self.capture_window_frame(method=method)
         sleep_s = max(0.0, min(15.0, float(delay_ms) / 1000.0))
         if sleep_s > 0:
             time.sleep(sleep_s)
-        bgr_b, src_b = self.capture_window_bgr(method=method)
+        bgr_b, meta_b = self.capture_window_frame(method=method)
+        mc_after = self._read_motion_context_snapshot() if include_motion_context else None
+
+        same_source = (
+            meta_a.get("backend") == meta_b.get("backend")
+            and meta_a.get("frameSource") == meta_b.get("frameSource")
+        )
+        if require_same_source and not same_source:
+            raise GakuClientError(
+                "Frame capture source changed between t0 and t1: "
+                f"{meta_a.get('backend')}/{meta_a.get('frameSource')} vs "
+                f"{meta_b.get('backend')}/{meta_b.get('frameSource')}"
+            )
 
         w, h, raw_a = _unpack_bgr(bgr_a)
         w_b, h_b, raw_b = _unpack_bgr(bgr_b)
@@ -773,9 +844,13 @@ class GakuAutoToolsClient:
             "height": h,
             "delayMs": int(max(0, min(15000, delay_ms))),
             "threshold": thresh,
-            "sources": [src_a, src_b],
+            "sources": [str(meta_a["backend"]), str(meta_b["backend"])],
+            "sameSource": same_source,
+            "frames": [meta_a, meta_b],
             "fullFrame": _metrics_rect(0, 0, w, h),
         }
+        if include_motion_context:
+            res["motionContext"] = {"before": mc_before, "after": mc_after}
 
         if rois:
             roi_results: list[dict[str, Any]] = []

@@ -22,6 +22,8 @@ from client import (  # noqa: E402
     discover_game_paths,
     read_log_tail,
 )
+from doctor import run_doctor  # noqa: E402
+from repro_bundle import collect_repro_bundle  # noqa: E402
 
 DEFAULT_CAPTURE_DIR = Path(
     os.environ.get("GAKU_AUTOTOOLS_CAPTURES", str(HERE.parent / "captures"))
@@ -233,6 +235,54 @@ def _static_tool_defs() -> list[dict[str, Any]]:
                     "save_images": {"type": "boolean", "default": False},
                     "output_dir": {"type": "string"},
                     "name_prefix": {"type": "string", "default": "diff"},
+                    "require_same_source": {"type": "boolean", "default": False},
+                    "include_motion_context": {"type": "boolean", "default": False},
+                },
+            },
+        },
+        {
+            "name": "gaku_doctor",
+            "description": "Run local GakuAutoTools installation, GakuLoader ini/log, HTTP endpoint, and plugin registration diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "game_root": {"type": "string"},
+                    "ini_path": {"type": "string"},
+                    "log_path": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "gaku_repro_bundle",
+            "description": "Collect a shareable, reproducible Motion inspection/regression evidence directory (evidence.json, SUMMARY.md, paired frames, optional 3D capture, and diagnostics).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "output_dir": {"type": "string"},
+                    "name": {"type": "string"},
+                    "motion_key": {"type": "string"},
+                    "time_seconds": {"type": "number"},
+                    "slot_index": {"type": "integer"},
+                    "pause": {"type": "boolean", "default": True},
+                    "delay_ms": {"type": "integer", "default": 500},
+                    "threshold": {"type": "integer", "default": 10},
+                    "method": {"type": "string", "enum": ["auto", "present", "maafw", "gdi"], "default": "present"},
+                    "rois": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "rect": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+                            },
+                            "required": ["rect"],
+                        },
+                    },
+                    "capture_3d": {"type": "boolean", "default": True},
+                    "include_face": {"type": "boolean", "default": True},
+                    "include_burst": {"type": "boolean", "default": True},
+                    "note": {"type": "string"},
+                    "settle_ms": {"type": "integer", "default": 400},
                 },
             },
         },
@@ -498,7 +548,43 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
                 save_images=bool(a.get("save_images", False)),
                 output_dir=out_dir,
                 name_prefix=str(a.get("name_prefix", "diff")),
+                require_same_source=bool(a.get("require_same_source", False)),
+                include_motion_context=bool(a.get("include_motion_context", False)),
             ), False
+
+        if name == "gaku_doctor":
+            rep = run_doctor(
+                client,
+                game_root=a.get("game_root"),
+                ini_path=a.get("ini_path"),
+                log_path=a.get("log_path"),
+            )
+            return rep, not bool((rep.get("summary") or {}).get("ok"))
+
+        if name == "gaku_repro_bundle":
+            out_dir = Path(
+                a.get("output_dir")
+                or (Path(_resolved_paths(client).get("captureDir") or DEFAULT_CAPTURE_DIR) / "repro_bundles")
+            )
+            res = collect_repro_bundle(
+                client,
+                out_dir,
+                name=str(a.get("name", "")),
+                motion_key=str(a.get("motion_key", "")),
+                time_seconds=float(a["time_seconds"]) if a.get("time_seconds") is not None else None,
+                slot_index=int(a["slot_index"]) if a.get("slot_index") is not None else None,
+                pause=bool(a.get("pause", True)),
+                delay_ms=int(a.get("delay_ms", 500)),
+                threshold=int(a.get("threshold", 10)),
+                method=str(a.get("method", "present")),
+                rois=list(a.get("rois") or []) or None,
+                capture_3d=bool(a.get("capture_3d", True)),
+                include_face=bool(a.get("include_face", True)),
+                include_burst=bool(a.get("include_burst", True)),
+                note=str(a.get("note", "")),
+                settle_ms=int(a.get("settle_ms", 400)),
+            )
+            return res, not bool(res.get("ok"))
 
         if name == "gaku_log_tail":
             raw_log = str(a.get("log_path") or _resolved_paths(client).get("logPath") or "").strip()

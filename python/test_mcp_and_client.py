@@ -19,12 +19,16 @@ if str(HERE) not in sys.path:
 
 from client import (  # noqa: E402
     GakuAutoToolsClient,
+    GakuClientError,
     GakuOfflineError,
     GakuProtocolError,
+    _encode_png_bgr24_stdlib,
     configure_gakuloader_profile,
 )
+from doctor import run_doctor  # noqa: E402
 import gaku_mcp_server  # noqa: E402
 from gaku_mcp_server import handle_rpc, registry_name_to_mcp_name  # noqa: E402
+from repro_bundle import collect_repro_bundle  # noqa: E402
 
 
 class _MockState:
@@ -39,6 +43,8 @@ class _MockState:
         self.ui_503_once: bool = False
         self.frame_seq: int = 0
         self.status_calls: int = 0
+        self.frame_source: str = "present"
+        self.frame_sources: list[str] = []
         self.dynamic_tools: list[dict] = [
             {
                 "owner": "gaku.autotools",
@@ -83,6 +89,48 @@ class _MockState:
                 "owner": "gakumotion",
                 "name": "motion.diag_physics",
                 "description": "Read physics diagnostics",
+                "inputSchema": {"type": "object", "properties": {}},
+                "executionThread": "any",
+            },
+            {
+                "owner": "gakumotion",
+                "name": "motion.formation",
+                "description": "Inspect or switch formation slot",
+                "inputSchema": {"type": "object", "properties": {"action": {"type": "string"}, "slot_index": {"type": "integer"}}},
+                "executionThread": "main",
+            },
+            {
+                "owner": "gakumotion",
+                "name": "motion.transport",
+                "description": "Playback transport control",
+                "inputSchema": {"type": "object", "properties": {"action": {"type": "string"}, "value": {"type": "number"}}},
+                "executionThread": "main",
+            },
+            {
+                "owner": "gakumotion",
+                "name": "diag.physics",
+                "description": "Read physics diagnostics",
+                "inputSchema": {"type": "object", "properties": {}},
+                "executionThread": "any",
+            },
+            {
+                "owner": "gakumotion",
+                "name": "diag.face",
+                "description": "Read face diagnostics",
+                "inputSchema": {"type": "object", "properties": {"only_active": {"type": "boolean"}}},
+                "executionThread": "any",
+            },
+            {
+                "owner": "gakumotion",
+                "name": "diag.burst",
+                "description": "Read frame burst diagnostics",
+                "inputSchema": {"type": "object", "properties": {}},
+                "executionThread": "any",
+            },
+            {
+                "owner": "screenshotmanager",
+                "name": "screenshot.capabilities",
+                "description": "Read ScreenshotManager capabilities",
                 "inputSchema": {"type": "object", "properties": {}},
                 "executionThread": "any",
             },
@@ -136,8 +184,9 @@ def _make_handler(state: _MockState):
             self.send_header("X-Frame-Width", str(w))
             self.send_header("X-Frame-Height", str(h))
             self.send_header("X-Frame-Format", "bgr24")
+            frame_source = state.frame_sources.pop(0) if state.frame_sources else state.frame_source
             self.send_header("X-Unity-Frame", str(70 + state.frame_seq))
-            self.send_header("X-Frame-Source", "present")
+            self.send_header("X-Frame-Source", frame_source)
             self.end_headers()
             self.wfile.write(pix)
 
@@ -155,6 +204,11 @@ def _make_handler(state: _MockState):
                     {
                         "ok": True,
                         "plugin": "gaku.autotools",
+                        "version": "0.2.0",
+                        "runtimeReady": True,
+                        "windowFound": True,
+                        "clientWidth": 540,
+                        "clientHeight": 960,
                         "ticks": 100 + state.status_calls * 5,
                         "actorTicks": 200,
                         "toolCount": len(state.dynamic_tools),
@@ -317,17 +371,46 @@ def _make_handler(state: _MockState):
                 targs = body.get("arguments") or {}
                 state.tool_calls.append({"name": tname, "arguments": targs})
                 if tname == "motion.status":
-                    self._send_json(200, {"ok": True, "ready": state.status_calls >= 2})
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "ready": state.status_calls >= 2,
+                            "loadedMotionKey": "dance_jump",
+                            "playback": 1,
+                            "time": 1.25,
+                            "actor": {"name": "fktn"},
+                            "clock": {"time": 1.25, "frame": 75},
+                        },
+                    )
                 elif tname == "motion.load":
-                    self._send_json(200, {"ok": True, "loaded": targs.get("motionKey", "")})
+                    self._send_json(200, {"ok": True, "loaded": targs.get("motionKey", targs.get("motion_key", ""))})
+                elif tname == "motion.formation":
+                    self._send_json(200, {"ok": True, "active": True, "selectedSlot": targs.get("slot_index", 0)})
+                elif tname == "motion.transport":
+                    self._send_json(200, {"ok": True, "action": targs.get("action", ""), "value": targs.get("value")})
                 elif tname == "motion.scene_nodes":
                     self._send_json(200, {"ok": True, "nodes": [{"name": "StageBackdrop", "active": True}]})
                 elif tname == "diag.physics":
                     self._send_json(200, {"ok": True, "available": True, "solvedBones": 12})
+                elif tname == "diag.face":
+                    self._send_json(200, {"ok": True, "activeCount": 2, "channels": [{"index": 1, "value": 0.42}]})
+                elif tname == "diag.burst":
+                    self._send_json(200, {"ok": True, "sampleCount": 4, "maxDelta": 0.002})
                 elif tname == "motion.diag_physics":
                     self._send_json(200, {"ok": True, "available": True, "solvedBones": 12})
+                elif tname == "screenshot.capabilities":
+                    self._send_json(200, {"ok": True, "formats": ["png"], "alphaModes": ["opaque"]})
                 elif tname == "screenshot.capture_3d":
-                    self._send_json(200, {"ok": True, "path": "C:/mock/3d.png", "width": 1280, "height": 720})
+                    out_path = str(targs.get("path") or "").strip()
+                    if out_path:
+                        p = Path(out_path)
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_bytes(_encode_png_bgr24_stdlib(2, 2, b"\x10\x20\x30" * 4))
+                    self._send_json(
+                        200,
+                        {"ok": True, "path": out_path or "C:/mock/3d.png", "width": 1280, "height": 720},
+                    )
                 elif tname == "base.status":
                     self._send_json(200, {"ok": True, "plugin": "gaku.autotools"})
                 else:
@@ -670,30 +753,32 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
         env = dict(os.environ)
         env["GAKU_AUTOTOOLS_URL"] = f"http://127.0.0.1:{self.port}"
         env["GAKU_AUTOTOOLS_TOKEN"] = "test-tok"
-        proc = subprocess.Popen(
+        with subprocess.Popen(
             [sys.executable, str(HERE / "gaku_mcp_server.py")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
-        )
-        assert proc.stdin and proc.stdout
-        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n").encode("utf-8"))
-        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n").encode("utf-8"))
-        proc.stdin.flush()
-        _init_line = json.loads(proc.stdout.readline().decode("utf-8"))
-        _list_line = json.loads(proc.stdout.readline().decode("utf-8"))
-        self.assertFalse(any(t["name"] == "gaku_motion_load" for t in _list_line["result"]["tools"]))
+        ) as proc:
+            assert proc.stdin and proc.stdout and proc.stderr
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n").encode("utf-8"))
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            _init_line = json.loads(proc.stdout.readline().decode("utf-8"))
+            _list_line = json.loads(proc.stdout.readline().decode("utf-8"))
+            self.assertFalse(any(t["name"] == "gaku_motion_load" for t in _list_line["result"]["tools"]))
 
-        # Simulate plugin registering motion tools after MCP client initialized
-        self.state.dynamic_tools = saved_tools
-        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gaku_status", "arguments": {}}}) + "\n").encode("utf-8"))
-        proc.stdin.flush()
-        _status_line = json.loads(proc.stdout.readline().decode("utf-8"))
-        notif_line = json.loads(proc.stdout.readline().decode("utf-8"))
-        self.assertEqual(notif_line.get("method"), "notifications/tools/list_changed")
-        proc.stdin.close()
-        proc.wait(timeout=5)
+            # Simulate plugin registering motion tools after MCP client initialized
+            self.state.dynamic_tools = saved_tools
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gaku_status", "arguments": {}}}) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            _status_line = json.loads(proc.stdout.readline().decode("utf-8"))
+            notif_line = json.loads(proc.stdout.readline().decode("utf-8"))
+            self.assertEqual(notif_line.get("method"), "notifications/tools/list_changed")
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+            proc.wait(timeout=5)
 
     def test_hardened_tap_text_safety_uniqueness_and_verification(self) -> None:
         # 1. Covers extended danger labels (清除全部缓存, 删除本地数据)
@@ -728,6 +813,180 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
         ver_fail = self.client.tap_text("确定", verify_after_ms=10, verify_text_gone=True)
         self.assertFalse(ver_fail["ok"])
         self.assertFalse(ver_fail["verification"]["textGone"])
+
+    def test_stage2_frame_metadata_doctor_and_repro_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. save_window_png & capture_diff preserve frameSource / unityFrame / motionContext
+            png_res = self.client.save_window_png(tmp_path / "shot.png", method="present")
+            self.assertEqual(png_res["frameSource"], "present")
+            self.assertGreater(png_res["unityFrame"], 70)
+
+            diff_res = self.client.capture_diff(
+                delay_ms=0,
+                method="present",
+                require_same_source=True,
+                include_motion_context=True,
+            )
+            self.assertTrue(diff_res["sameSource"])
+            self.assertEqual(len(diff_res["frames"]), 2)
+            self.assertEqual(diff_res["frames"][0]["frameSource"], "present")
+            self.assertGreater(diff_res["frames"][1]["unityFrame"], diff_res["frames"][0]["unityFrame"])
+            self.assertIn("before", diff_res["motionContext"])
+            self.assertEqual(diff_res["motionContext"]["after"]["motionStatus"]["loadedMotionKey"], "dance_jump")
+            self.assertEqual(diff_res["motionContext"]["after"]["physics"]["solvedBones"], 12)
+
+            # Mismatched source between frames triggers clear error when require_same_source=True
+            self.state.frame_sources = ["screenshotmanager", "present"]
+            with self.assertRaises(GakuClientError) as src_ctx:
+                self.client.capture_diff(delay_ms=0, method="present", require_same_source=True)
+            self.assertIn("source changed", str(src_ctx.exception))
+
+            # 2. doctor.run_doctor checks fake game installation online and offline
+            game_dir = tmp_path / "game"
+            plugins_dir = game_dir / "GakuLoader" / "plugins"
+            cfg_dir = game_dir / "GakuLoader" / "Configs"
+            logs_dir = game_dir / "GakuLoader" / "Logs"
+            plugins_dir.mkdir(parents=True)
+            cfg_dir.mkdir(parents=True)
+            logs_dir.mkdir(parents=True)
+            (game_dir / "gakumas.exe").write_bytes(b"MZ")
+            (game_dir / "version.dll").write_bytes(b"VER")
+            (plugins_dir / "GakuAutoTools.dll").write_bytes(b"AUTO")
+            (plugins_dir / "GakuMotion.dll").write_bytes(b"MOT")
+            (plugins_dir / "ScreenshotManager.dll").write_bytes(b"SCR")
+            ini_file = cfg_dir / "gakuloader.ini"
+            ini_file.write_text(
+                "[plugins]\nGakuAutoTools.dll = true\nGakuMotion.dll = true\nScreenshotManager.dll = true\n",
+                encoding="utf-8",
+            )
+            log_file = logs_dir / "gakuloader.log"
+            log_file.write_text("[info] GakuAutoTools initialized\n", encoding="utf-8")
+
+            doc_online = run_doctor(self.client, game_root=game_dir, ini_path=ini_file, log_path=log_file)
+            self.assertTrue(doc_online["summary"]["ok"])
+            self.assertTrue(doc_online["summary"]["online"])
+            self.assertEqual(doc_online["summary"]["errors"], 0)
+            self.assertIn("gakumotion", doc_online["plugins"]["registeredOwners"])
+
+            offline_client = GakuAutoToolsClient(base_url="http://127.0.0.1:1")
+            doc_offline = run_doctor(offline_client, game_root=game_dir, ini_path=ini_file, log_path=log_file)
+            self.assertFalse(doc_offline["summary"]["online"])
+            self.assertTrue(doc_offline["summary"]["ok"])
+
+            # 3. collect_repro_bundle produces self-contained artifacts & replayCommand
+            bundle = collect_repro_bundle(
+                self.client,
+                tmp_path / "bundles",
+                name="jump_jitter",
+                motion_key="dance_jump",
+                time_seconds=1.5,
+                slot_index=0,
+                pause=True,
+                delay_ms=0,
+                method="present",
+                rois=[{"name": "right", "rect": [2, 0, 2, 2]}],
+                capture_3d=True,
+                note="stage2 unit repro",
+                settle_ms=0,
+                game_root=game_dir,
+                ini_path=ini_file,
+                log_path=log_file,
+            )
+            self.assertTrue(bundle["ok"])
+            evidence_path = Path(bundle["evidencePath"])
+            summary_path = Path(bundle["summaryPath"])
+            self.assertTrue(evidence_path.is_file())
+            self.assertTrue(summary_path.is_file())
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+            self.assertEqual(evidence["name"], "jump_jitter")
+            self.assertIn("repro_bundle.py", evidence["replayCommand"])
+            self.assertEqual(evidence["diagnostics"]["physics"]["solvedBones"], 12)
+            self.assertEqual({a["role"] for a in bundle["artifacts"]}, {"window_t0", "window_t1", "capture_3d"})
+            for art in bundle["artifacts"]:
+                self.assertTrue(Path(art["path"]).is_file())
+                self.assertEqual(len(art["sha256"]), 64)
+
+            # 4. MCP static tools gaku_doctor, gaku_repro_bundle, and gaku_capture_diff extensions
+            listed_tools = handle_rpc(self.client, {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})["result"]["tools"]
+            listed_names = {t["name"] for t in listed_tools}
+            self.assertIn("gaku_doctor", listed_names)
+            self.assertIn("gaku_repro_bundle", listed_names)
+
+            mcp_diff = handle_rpc(
+                self.client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "gaku_capture_diff",
+                        "arguments": {"delay_ms": 0, "method": "present", "require_same_source": True, "include_motion_context": True},
+                    },
+                },
+            )
+            mcp_diff_payload = json.loads(mcp_diff["result"]["content"][0]["text"])
+            self.assertTrue(mcp_diff_payload["sameSource"])
+            self.assertIn("motionContext", mcp_diff_payload)
+
+            mcp_doc = handle_rpc(
+                self.client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {"name": "gaku_doctor", "arguments": {"game_root": str(game_dir), "ini_path": str(ini_file), "log_path": str(log_file)}},
+                },
+            )
+            self.assertTrue(json.loads(mcp_doc["result"]["content"][0]["text"])["summary"]["online"])
+
+            mcp_bundle = handle_rpc(
+                self.client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "gaku_repro_bundle",
+                        "arguments": {
+                            "output_dir": str(tmp_path / "mcp_bundles"),
+                            "name": "mcp_repro",
+                            "delay_ms": 0,
+                            "settle_ms": 0,
+                            "game_root": str(game_dir),
+                            "ini_path": str(ini_file),
+                            "log_path": str(log_file),
+                        },
+                    },
+                },
+            )
+            mcp_bundle_payload = json.loads(mcp_bundle["result"]["content"][0]["text"])
+            self.assertTrue(Path(mcp_bundle_payload["evidencePath"]).is_file())
+
+            # 5. Pure-stdlib subprocess execution of doctor.main and repro_bundle.main with numpy/PIL/cv2 blocked
+            stdlib_script = (
+                "import importlib.abc, json, sys\n"
+                "class _Blocker(importlib.abc.MetaPathFinder):\n"
+                "    def find_spec(self, fullname, path=None, target=None):\n"
+                "        if fullname.split('.')[0] in ('numpy', 'PIL', 'cv2'):\n"
+                "            raise ImportError(f'blocked {fullname}')\n"
+                "        return None\n"
+                "sys.meta_path.insert(0, _Blocker())\n"
+                f"sys.path.insert(0, {str(HERE)!r})\n"
+                "import doctor, repro_bundle\n"
+                f"rc_doc = doctor.main(['--game-root', {str(game_dir)!r}, '--ini', {str(ini_file)!r}, '--log', {str(log_file)!r}, '--json'])\n"
+                f"rc_rep = repro_bundle.main(['--out', {str(tmp_path / 'cli_bundles')!r}, '--name', 'cli_pure', '--delay-ms', '0'])\n"
+                "assert rc_doc == 0 and rc_rep == 0, (rc_doc, rc_rep)\n"
+            )
+            env = dict(os.environ)
+            env["GAKU_AUTOTOOLS_URL"] = f"http://127.0.0.1:{self.port}"
+            env["GAKU_AUTOTOOLS_TOKEN"] = "test-tok"
+            env["GAKU_GAME_ROOT"] = str(game_dir)
+            env["GAKU_LOADER_INI"] = str(ini_file)
+            env["GAKU_LOADER_LOG"] = str(log_file)
+            cli_res = subprocess.run([sys.executable, "-c", stdlib_script], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(cli_res.returncode, 0, cli_res.stderr)
 
 
 if __name__ == "__main__":

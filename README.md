@@ -47,6 +47,17 @@ python python\probe_m0.py fit
 python python\probe_m0.py guard on
 ```
 
+## 首次安装自检与 Motion 复现证据包
+
+```powershell
+# 跨机首装 / 插件激活自检（纯 Python 标准库，可输出 JSON）
+python python\doctor.py
+python python\doctor.py --json
+
+# 固定曲目、时间点、槽位采集可交接证据包（含 evidence.json、SUMMARY.md、双帧 PNG、3D 截图与诊断读数）
+python python\repro_bundle.py --name btw_t69 --motion "Beyond the way" --time 69.25 --slot 0 --delay-ms 500 --note "physics check"
+```
+
 ## 接入 `hiro-gakumas-hero` 新设备层
 
 ```powershell
