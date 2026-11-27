@@ -22,6 +22,7 @@ GakuAutoTools 让 Antigravity、Claude、Codex、Cursor 或任何 MCP 客户端�
 ## 为什么用 GakuAutoTools
 
 - **不抢鼠标也不抢前台窗口**：`VirtualInput` 通过 `gakuloader.hooks` 将 `GetCursorPos` / `GetKeyState` / `GetAsyncKeyState` 隔离伪装在 Unity 窗口线程上，后台直接投递输入。
+- **从游戏未启动到任务完成的完整闭环**：配合 [Gaku-Mod-Tools/Mod-Directory](https://github.com/Gaku-Mod-Tools/Mod-Directory) 收录的可选第三方启动器，AI 可独立完成冷启动拉起、标题/更新/活动弹窗清理、业务流程执行、证据导出与温和退游，无需手动点 DMM。
 - **读真实 Unity UI 树，省 Token 且免 Hook 冲突**：`Il2CppUiProbe` 在主线程按需遍历激活的 `Canvas`，输出去重紧凑文本、节点路径与矩形坐标，避免全屏盲猜。
 - **后台抓帧零 Base64 膨胀**：`/frame.raw` 输出原生二进制 BGR24 帧（已加载 `ScreenshotManager` 时复用其 Provider，未加载时懒挂载 D3D12 `Present`）；MCP 截图只返回落盘路径或纯数值差值。
 - **内置 F1 监控看板**：插件接入 `GakuLoader` F1 面板（Dear ImGui），内置绘制矢量 Icon 与版本号，实时展示 HTTP Server 监听状态、各子系统就绪度、Agent 活动状态与最近请求记录，并支持一键开关 `Input Guard`。
@@ -61,6 +62,27 @@ args 为 ["<仓库路径>/python/gaku_mcp_server.py"]）。完成后告诉我是
 ```
 
 运行 `python python/doctor.py` 可随时一键体检路径、`GakuAutoTools.dll` SHA-256、`gakuloader.ini`、实时 `/tools` 注册与 `gakuloader.log`。
+
+## 端到端全自动闭环：从游戏未启动到任务完成
+
+配合 [Gaku-Mod-Tools/Mod-Directory](https://github.com/Gaku-Mod-Tools/Mod-Directory) 索引的可选社区第三方启动方案（如 [`Gakumas_Launcher`](https://github.com/a4nqi3n/Gakumas_Launcher)、[`gakumas-launcher`](https://github.com/i0rph/gakumas-launcher)），GakuAutoTools 能把「游戏还没开」到「任务交付并安全退出」串成一条无人值守闭环：
+
+```text
+[1. 冷启动拉起] ────▶ [2. 标题 → 干净主页] ────▶ [3. 执行目标流程 / 调试] ────▶ [4. 证据归档与退游]
+gaku_launch_game       title_to_home 流程         home_to_dance_room /          repro_bundle / 差分图 /
+(清理畸形分辨率残留    (自动处理无文本 Start、     gaku_call("motion.*") /       gaku_stop_game (WM_CLOSE
+ 并等待 /health 在线)    下载确认、登录与活动弹窗)   diag.* / hiro 设备接入)       温和退出优先)
+```
+
+在游戏尚未启动时，只需给智能体一句指令：
+
+```text
+启动游戏，进入 3 人舞蹈训练室采集一组前后帧对比和 3D 截图证据包，完成后关闭游戏。
+```
+
+智能体即可依次串联 `gaku_launch_game` → `gaku_flow_run("title_to_home")` → `gaku_flow_run("home_to_dance_room", {"run_repro": true})` → `gaku_stop_game`，全程无需手动打开 DMM 客户端、点选更新或关闭公告弹窗，也不会占用你的键鼠。
+
+> **清晰解耦边界**：GakuAutoTools 本体不内置、不分发任何第三方启动器二进制文件或账号凭证。你可通过 `GAKU_LAUNCHER_PATH` 或 `gaku_launch_game(target_path=...)` 指向自己的启动器/快捷方式，或继续使用官方 DMM 启动后再接入。配置细节见 [docs/setup.md](docs/setup.md#optional-cold-boot-launchers-mod-directory)。
 
 ## 与其他方案对比
 

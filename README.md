@@ -22,6 +22,7 @@ GakuAutoTools lets Antigravity, Claude, Codex, Cursor, or any MCP client inspect
 ## Why GakuAutoTools
 
 - **Your cursor and foreground window stay untouched**: `VirtualInput` isolates `GetCursorPos` / `GetKeyState` / `GetAsyncKeyState` spoofing to the Unity window thread and posts client messages directly.
+- **Zero-touch cold boot to completed task**: Pair `gaku_launch_game` with an optional third-party DMM-bypass launcher (from [Gaku-Mod-Tools/Mod-Directory](https://github.com/Gaku-Mod-Tools/Mod-Directory)) so an agent handles launch, login/promo modals, flow execution, evidence export, and graceful exit in one unattended pass.
 - **Reads real Unity UI trees, not blind full-screen images**: `Il2CppUiProbe` traverses active `Canvas` hierarchies on demand (`TMP_Text` / `Text` / `Selectable`) and defaults to compact deduped output, avoiding `GakuLocalify` text setter hook conflicts.
 - **Captures background frames without base64 bloat**: `/frame.raw` serves raw binary BGR24 frames (delegating to `ScreenshotManager` when loaded, or lazy-hooking D3D12 `Present` otherwise); MCP capture tools return file paths or numeric pixel diffs only.
 - **Built-in F1 Desktop UI status panel**: Inside `GakuLoader`'s F1 panel, GakuAutoTools renders a lightweight Dear ImGui dashboard showing the vector icon, version, HTTP server status, subsystem readiness, live agent activity/recent requests, and an `Input Guard` toggle.
@@ -61,6 +62,27 @@ and args ["<repo-path>/python/gaku_mcp_server.py"]. Tell me once configured.
 ```
 
 Run `python python/doctor.py` anytime to verify paths, DLL hash, `gakuloader.ini`, live `/status`, registered plugins, and `gakuloader.log`.
+
+## Closed-loop automation: from game off to task done
+
+When combined with an optional third-party launcher indexed in [Gaku-Mod-Tools/Mod-Directory](https://github.com/Gaku-Mod-Tools/Mod-Directory) — such as [`Gakumas_Launcher`](https://github.com/a4nqi3n/Gakumas_Launcher) or [`gakumas-launcher`](https://github.com/i0rph/gakumas-launcher) — GakuAutoTools turns an offline PC into a complete, hands-off execution loop:
+
+```text
+[1. Cold Launch] ──▶ [2. Title → Clean Home] ──▶ [3. Execute Goal / Flow] ──▶ [4. Evidence & Clean Exit]
+gaku_launch_game      title_to_home flow         home_to_dance_room /          repro_bundle / PNG diff /
+(cleans Screenmanager (TAP TO START, download    gaku_call("motion.*") /       gaku_stop_game (WM_CLOSE)
+ & polls /health)      confirm, promo banners)   diag.* / hiro device
+```
+
+With one natural-language prompt while the game is closed:
+
+```text
+Launch the game, enter the 3-person Dance Practice Room, collect a repro_bundle with frame diff and 3D shot, then close the game cleanly.
+```
+
+Your agent runs `gaku_launch_game` → `gaku_flow_run("title_to_home")` → `gaku_flow_run("home_to_dance_room", {"run_repro": true})` → `gaku_stop_game` without asking you to open DMM Game Player, click login popups, or give up your mouse.
+
+> **Decoupled by design**: GakuAutoTools neither bundles nor modifies third-party launcher binaries or account credentials. Point `GAKU_LAUNCHER_PATH` (or `gaku_launch_game(target_path=...)`) to your own launcher/shortcut, or launch the game yourself via DMM before connecting; see [docs/setup.md](docs/setup.md#optional-cold-boot-launchers-mod-directory).
 
 ## How it compares
 
@@ -119,7 +141,7 @@ Run `python python/doctor.py` first — it never taps any UI and checks paths, `
 - **HTTP `503` waiting for Unity main thread**: Occurs briefly during heavy asset/scene loading; `wait_for` and `ui_snapshot` retry safely while timed-out native tasks are atomically cancelled.
 - **Running `hiro-gakumas-hero` (`HIRO_DEVICE=gaku`)**: Disable `GakuLocalify.dll` in `gakuloader.ini` (or `probe_m0.py profile hiro`) so Japanese UI text stays intact.
 
-See [docs/setup.md](docs/setup.md#troubleshooting) for details.
+See [docs/setup.md](docs/setup.md#6-verification--troubleshooting) for details.
 
 ## License
 

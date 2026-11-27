@@ -86,6 +86,14 @@ See [mcp_config.example.json](../mcp_config.example.json). For Antigravity (`~/.
 
 Copy [`skills/`](../skills/) (`gakumas-title-to-home` and `gakumas-dance-room-repro`) into your workspace `.agents/skills/` directory so Antigravity discovers them automatically.
 
+### Optional Cold-Boot Launchers (Mod-Directory)
+
+To let an agent start the game automatically from an offline state (`game_not_running`) through login/modals to task completion:
+
+1. Install any optional third-party DMM-bypass launcher of your choice from [Gaku-Mod-Tools/Mod-Directory](https://github.com/Gaku-Mod-Tools/Mod-Directory) (for example [`Gakumas_Launcher`](https://github.com/a4nqi3n/Gakumas_Launcher) or [`gakumas-launcher`](https://github.com/i0rph/gakumas-launcher)). GakuAutoTools does not bundle or manage launcher credentials or binaries.
+2. Point `GAKU_LAUNCHER_PATH` in your MCP `env` (or place a `gakumas (bypass DMM).lnk` shortcut inside `GAKU_GAME_ROOT`, or pass `target_path` directly to `gaku_launch_game`).
+3. On `gaku_launch_game`, GakuAutoTools can optionally switch `gakuloader.ini` profiles (`debug` vs `hiro`), clears any corrupted Unity `Screenmanager` landscape registry dimensions before start, launches detached, and polls `/health` until online — ready to chain directly into `gaku_flow_run(flow="title_to_home")` and downstream workflows, followed by `gaku_stop_game` when done.
+
 ---
 
 ## 5. `hiro-gakumas-hero` Integration
