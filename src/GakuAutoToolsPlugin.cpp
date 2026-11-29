@@ -18,6 +18,7 @@
 #include "../include/GakuAutoToolsRegistry.h"
 #include "Config.hpp"
 #include "AgentTelemetry.hpp"
+#include "AudioMuteGuard.hpp"
 #include "DesktopUiPanel.hpp"
 #include "HttpServer.hpp"
 #include "Il2CppUiProbe.hpp"
@@ -26,6 +27,7 @@
 #include "PresentCapture.hpp"
 #include "ToolRegistry.hpp"
 #include "VirtualInput.hpp"
+#include "WindowGuard.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -62,6 +64,8 @@ namespace
 
         AutoToolsConfig config{};
         VirtualInput virtualInput;
+        WindowGuard windowGuard;
+        AudioMuteGuard audioMute;
         Il2CppUiProbe uiProbe;
         ToolRegistry toolRegistry;
         PresentCapture presentCapture;
@@ -152,6 +156,36 @@ namespace
             j.Key("presentCapture");
             j.BeginObject();
             j.KvBool("hookInstalled", state.presentCapture.IsHookInstalled());
+            j.EndObject();
+        }
+        {
+            const WindowGuardSnapshot wsnap = state.windowGuard.Snapshot();
+            auto hexHwnd = [](HWND h) -> std::string {
+                if (!h) return "";
+                char buf[32]{};
+                std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));
+                return std::string(buf);
+            };
+            j.Key("windowGuard");
+            j.BeginObject();
+            j.KvBool("hooksInstalled", wsnap.hooksInstalled);
+            j.KvBool("keepBottom", wsnap.keepBottom);
+            j.KvString("unityHwnd", hexHwnd(wsnap.unityHwnd));
+            j.KvString("panelHwnd", hexHwnd(wsnap.panelHwnd));
+            j.KvString("consoleHwnd", hexHwnd(wsnap.consoleHwnd));
+            j.KvUInt("styleEnsureCount", wsnap.styleEnsureCount);
+            j.KvUInt("taskbarEnsureCount", wsnap.taskbarEnsureCount);
+            j.KvUInt("blockedFocusSteals", wsnap.blockedFocusSteals);
+            j.KvUInt("bottomPushCount", wsnap.bottomPushCount);
+            j.EndObject();
+        }
+        {
+            const AudioMuteSnapshot asnap = state.audioMute.Snapshot();
+            j.Key("audioMute");
+            j.BeginObject();
+            j.KvBool("initialized", asnap.initialized);
+            j.KvBool("muted", asnap.muted);
+            j.KvUInt("sessionsUpdated", asnap.sessionsUpdated);
             j.EndObject();
         }
         {
@@ -323,6 +357,72 @@ namespace
         return j.Take();
     }
 
+    std::string ExecuteWindowGuard(PluginState& state, const GakuMotion::jsonlite::Value& body, int& outHttpStatus)
+    {
+        if (const auto* vKeep = body.Find("keepBottom"))
+        {
+            if (!vKeep->IsBool())
+            {
+                outHttpStatus = 400;
+                return MakeErr("Field 'keepBottom' must be a bool");
+            }
+            state.windowGuard.SetKeepBottom(vKeep->AsBool(false));
+        }
+
+        const bool sendToBottom = body.BoolPath("sendToBottom", false);
+        const bool focus = body.BoolPath("focus", false);
+        const bool ensureTaskbar = body.BoolPath("ensureTaskbar", false);
+        const std::string target = body.StringPath("target", "game");
+
+        bool sentBottom = false;
+        bool focused = false;
+        bool taskbarRefreshed = false;
+
+        if (sendToBottom)
+            sentBottom = state.windowGuard.SendAllToBottom(true);
+        if (focus && !sendToBottom)
+            focused = state.windowGuard.FocusManagedWindow(target);
+        if (ensureTaskbar)
+            taskbarRefreshed = state.windowGuard.RequestTaskbarRefreshNow();
+
+        const WindowGuardSnapshot wsnap = state.windowGuard.Snapshot();
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", true);
+        j.KvBool("hooksInstalled", wsnap.hooksInstalled);
+        j.KvBool("keepBottom", wsnap.keepBottom);
+        j.KvBool("sentToBottom", sentBottom);
+        j.KvBool("focused", focused);
+        j.KvBool("taskbarRefreshed", taskbarRefreshed);
+        j.KvUInt("styleEnsureCount", wsnap.styleEnsureCount);
+        j.KvUInt("taskbarEnsureCount", wsnap.taskbarEnsureCount);
+        j.KvUInt("blockedFocusSteals", wsnap.blockedFocusSteals);
+        j.KvUInt("bottomPushCount", wsnap.bottomPushCount);
+        j.EndObject();
+        outHttpStatus = 200;
+        return j.Take();
+    }
+
+    std::string ExecuteAudioMute(PluginState& state, const GakuMotion::jsonlite::Value& body, int& outHttpStatus)
+    {
+        const auto* vMuted = body.Find("muted");
+        if (!vMuted || !vMuted->IsBool())
+        {
+            outHttpStatus = 400;
+            return MakeErr("Field 'muted' (bool) is required");
+        }
+        state.audioMute.SetMuted(vMuted->AsBool(false));
+        const AudioMuteSnapshot asnap = state.audioMute.Snapshot();
+        Json::Builder j;
+        j.BeginObject();
+        j.KvBool("ok", true);
+        j.KvBool("muted", asnap.muted);
+        j.KvUInt("sessionsUpdated", asnap.sessionsUpdated);
+        j.EndObject();
+        outHttpStatus = 200;
+        return j.Take();
+    }
+
     GakuStatus InvokeBaseTool(PluginState* state,
                               const char* argsJson,
                               uint32_t responseCapacity,
@@ -378,6 +478,12 @@ namespace
         case 6: // base.resize_window
             outJson = ExecuteWindowResize(*state, args, true, httpStatus);
             break;
+        case 7: // base.set_window_guard
+            outJson = ExecuteWindowGuard(*state, args, httpStatus);
+            break;
+        case 8: // base.set_mute
+            outJson = ExecuteAudioMute(*state, args, httpStatus);
+            break;
         default:
             return GAKU_E_INVALID_ARGUMENT;
         }
@@ -416,6 +522,14 @@ namespace
     GakuStatus ToolBaseResizeWindow(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
     {
         return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 6);
+    }
+    GakuStatus ToolBaseSetWindowGuard(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 7);
+    }
+    GakuStatus ToolBaseSetMute(void* ud, const char* a, uint32_t c, char* r, uint32_t* req)
+    {
+        return InvokeBaseTool(static_cast<PluginState*>(ud), a, c, r, req, 8);
     }
 
     void RegisterBaseTools(PluginState& state)
@@ -478,6 +592,20 @@ namespace
                 GAKU_AUTOTOOLS_THREAD_ANY,
                 &ToolBaseResizeWindow
             },
+            {
+                "base.set_window_guard",
+                "Control keep-bottom no-focus guard, send windows to bottom, focus a managed window, or refresh the taskbar tab.",
+                R"({"type":"object","properties":{"keepBottom":{"type":"boolean"},"sendToBottom":{"type":"boolean"},"focus":{"type":"boolean"},"ensureTaskbar":{"type":"boolean"},"target":{"type":"string","enum":["game","panel","console"]}}})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseSetWindowGuard
+            },
+            {
+                "base.set_mute",
+                "Mute or unmute all WASAPI audio sessions belonging to the game process and its children.",
+                R"({"type":"object","properties":{"muted":{"type":"boolean"}},"required":["muted"]})",
+                GAKU_AUTOTOOLS_THREAD_ANY,
+                &ToolBaseSetMute
+            },
         };
 
         for (const auto& def : kBaseTools)
@@ -514,6 +642,8 @@ namespace
             j.KvBool("runtimeReady", state.uiProbe.IsReady());
             j.KvBool("virtualInputHooks", state.virtualInput.HooksInstalled());
             j.KvBool("inputGuard", state.virtualInput.IsInputGuardEnabled());
+            j.KvBool("keepBottom", state.windowGuard.IsKeepBottomEnabled());
+            j.KvBool("muted", state.audioMute.IsMuted());
             j.KvUInt("ticks", state.ticks.load(std::memory_order_relaxed));
             j.EndObject();
             return HttpResponse::Json(200, j.Take());
@@ -641,6 +771,30 @@ namespace
 
             int httpStatus = 200;
             std::string json = ExecuteWindowResize(state, body, req.path == "/window/resize", httpStatus);
+            return HttpResponse::Json(httpStatus, std::move(json));
+        }
+
+        if (req.method == "POST" && req.path == "/window/guard")
+        {
+            GakuMotion::jsonlite::Value body;
+            std::string parseErr;
+            if (!ParseJsonObjectBody(req.body, body, parseErr))
+                return HttpResponse::Json(400, MakeErr(parseErr));
+
+            int httpStatus = 200;
+            std::string json = ExecuteWindowGuard(state, body, httpStatus);
+            return HttpResponse::Json(httpStatus, std::move(json));
+        }
+
+        if (req.method == "POST" && req.path == "/audio/mute")
+        {
+            GakuMotion::jsonlite::Value body;
+            std::string parseErr;
+            if (!ParseJsonObjectBody(req.body, body, parseErr))
+                return HttpResponse::Json(400, MakeErr(parseErr));
+
+            int httpStatus = 200;
+            std::string json = ExecuteAudioMute(state, body, httpStatus);
             return HttpResponse::Json(httpStatus, std::move(json));
         }
 
@@ -777,6 +931,16 @@ namespace
         if (!cfgNote.empty())
             state->Log(GAKU_LOG_WARNING, "[GakuAutoTools] " + cfgNote);
 
+        state->audioMute.Initialize(state->config.muteOnStartup);
+
+        std::string winErr;
+        if (!state->windowGuard.Initialize(state->hasHooks ? &state->hooks : nullptr,
+                state->config.keepBottomOnStartup, winErr) || !winErr.empty())
+        {
+            if (!winErr.empty())
+                state->Log(GAKU_LOG_WARNING, "[GakuAutoTools] WindowGuard partial init: " + winErr);
+        }
+
         std::string inputErr;
         if (!state->virtualInput.Initialize(state->hasHooks ? &state->hooks : nullptr,
                 state->config.enableVirtualInput && state->hasHooks, inputErr))
@@ -796,6 +960,8 @@ namespace
         {
             state->Log(GAKU_LOG_ERROR, "[GakuAutoTools] Failed to register gakuautotools.registry/v1");
             state->virtualInput.Shutdown();
+            state->windowGuard.Shutdown();
+            state->audioMute.Shutdown();
             return regStatus;
         }
 
@@ -811,6 +977,8 @@ namespace
             state->Log(GAKU_LOG_ERROR, "[GakuAutoTools] HttpServer failed to start: " + httpErr);
             state->presentCapture.Shutdown();
             state->virtualInput.Shutdown();
+            state->windowGuard.Shutdown();
+            state->audioMute.Shutdown();
             return GAKU_E_INTERNAL;
         }
 
@@ -845,6 +1013,7 @@ namespace
         if (!state) return;
 
         state->virtualInput.SetUnityThreadId(GetCurrentThreadId());
+        state->windowGuard.OnMainThreadTick();
         state->ticks.fetch_add(1, std::memory_order_relaxed);
 
         if (!state->runtimeNotified.load(std::memory_order_acquire) && state->runtime.getGameAssembly)
@@ -871,6 +1040,9 @@ namespace
         if (!state || state->shuttingDown.load(std::memory_order_acquire) || !state->hasDesktopUi)
             return;
 
+        const WindowGuardSnapshot wsnap = state->windowGuard.Snapshot();
+        const AudioMuteSnapshot asnap = state->audioMute.Snapshot();
+
         DesktopUiPanelModel model{};
         model.version = kPluginVersion;
         model.port = state->httpServer.BoundPort();
@@ -880,24 +1052,35 @@ namespace
         model.windowFound = state->virtualInput.GetClientSize(model.clientWidth, model.clientHeight);
         model.virtualInputHooks = state->virtualInput.HooksInstalled();
         model.inputGuard = state->virtualInput.IsInputGuardEnabled();
+        model.windowGuardHooks = wsnap.hooksInstalled;
+        model.keepBottom = wsnap.keepBottom;
+        model.audioMuted = asnap.muted;
+        model.taskbarEnsureCount = wsnap.taskbarEnsureCount;
+        model.blockedFocusSteals = wsnap.blockedFocusSteals;
         model.frameProviderOwner = state->toolRegistry.FrameProviderOwner();
         model.frameProviderRegistered = !model.frameProviderOwner.empty();
         model.presentHookInstalled = state->presentCapture.IsHookInstalled();
         model.registeredTools = static_cast<uint32_t>(state->toolRegistry.ToolCount());
         model.telemetry = state->telemetry.Snapshot();
 
-        bool toggleGuard = false;
-        bool clearTelemetry = false;
+        DesktopUiPanelActions actions{};
         RenderDesktopUiPanel(
             state->desktopUi,
             state->hasAppearance ? &state->appearance : nullptr,
             model,
-            toggleGuard,
-            clearTelemetry);
+            actions);
 
-        if (toggleGuard)
+        if (actions.toggleInputGuard)
             state->virtualInput.SetInputGuard(!model.inputGuard);
-        if (clearTelemetry)
+        if (actions.toggleKeepBottom)
+            state->windowGuard.SetKeepBottom(!model.keepBottom);
+        if (actions.toggleMute)
+            state->audioMute.SetMuted(!model.audioMuted);
+        if (actions.sendToBottom)
+            state->windowGuard.SendAllToBottom(true);
+        if (actions.refreshTaskbar)
+            state->windowGuard.RequestTaskbarRefreshNow();
+        if (actions.clearTelemetry)
             state->telemetry.ClearRecent();
     }
 
@@ -912,6 +1095,8 @@ namespace
         state->httpServer.Stop();
         state->presentCapture.Shutdown();
         state->virtualInput.Shutdown();
+        state->windowGuard.Shutdown();
+        state->audioMute.Shutdown();
         state->Log(GAKU_LOG_INFO, "[GakuAutoTools] Shut down cleanly.");
         delete state;
     }

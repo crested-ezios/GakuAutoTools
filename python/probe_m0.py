@@ -51,6 +51,21 @@ def main(argv: list[str] | None = None) -> int:
     p_guard = sub.add_parser("guard")
     p_guard.add_argument("state", choices=("on", "off"))
 
+    p_bot = sub.add_parser("bottom")
+    p_bot.add_argument("mode", choices=("on", "off", "now", "focus", "taskbar"))
+    p_bot.add_argument("--target", choices=("game", "panel", "console"), default="game")
+
+    p_mute = sub.add_parser("mute")
+    p_mute.add_argument("state", choices=("on", "off"))
+
+    p_launch = sub.add_parser("launch")
+    p_launch.add_argument("--target", default="")
+    p_launch.add_argument("--wait-s", type=float, default=60.0)
+    p_launch.add_argument("--keep-bottom", action="store_true")
+    p_launch.add_argument("--no-keep-bottom", action="store_true")
+    p_launch.add_argument("--mute", action="store_true")
+    p_launch.add_argument("--no-mute", action="store_true")
+
     p_prof = sub.add_parser("profile")
     p_prof.add_argument("mode", choices=("debug", "hiro"))
     p_prof.add_argument("--ini", default="", help="Path to gakuloader.ini (auto-discovered if omitted)")
@@ -81,6 +96,26 @@ def main(argv: list[str] | None = None) -> int:
         out = client.resize_window(args.width, args.height) if (args.width and args.height) else client.fit_window()
     elif args.cmd == "guard":
         out = client.set_input_guard(args.state == "on")
+    elif args.cmd == "bottom":
+        if args.mode == "on":
+            out = client.set_window_guard(keep_bottom=True, send_to_bottom=True)
+        elif args.mode == "off":
+            out = client.set_window_guard(keep_bottom=False)
+        elif args.mode == "now":
+            out = client.set_window_guard(send_to_bottom=True)
+        elif args.mode == "focus":
+            out = client.set_window_guard(focus=True, target=args.target)
+        else:
+            out = client.set_window_guard(ensure_taskbar=True)
+    elif args.cmd == "mute":
+        out = client.set_mute(args.state == "on")
+    elif args.cmd == "launch":
+        tgt = args.target.strip() or discover_game_paths().get("launcherPath") or ""
+        if not tgt:
+            raise FileNotFoundError("Could not auto-discover game launcher; pass --target or set GAKU_LAUNCHER_PATH")
+        kb = True if args.keep_bottom else (False if args.no_keep_bottom else None)
+        mt = True if args.mute else (False if args.no_mute else None)
+        out = client.launch_game(tgt, wait_s=args.wait_s, keep_bottom=kb, mute=mt)
     elif args.cmd == "profile":
         ini_path = args.ini.strip() or discover_game_paths().get("iniPath") or ""
         if not ini_path:

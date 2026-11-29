@@ -49,6 +49,9 @@ class _MockState:
         self.status_calls: int = 0
         self.frame_source: str = "present"
         self.frame_sources: list[str] = []
+        self.keep_bottom: bool = False
+        self.muted: bool = False
+        self.window_guard_calls: list[dict] = []
         self.dynamic_tools: list[dict] = [
             {
                 "owner": "gaku.autotools",
@@ -370,6 +373,23 @@ def _make_handler(state: _MockState):
                 self._send_json(200, {"ok": True, "enabled": state.guard})
             elif self.path == "/window/fit":
                 self._send_json(200, {"ok": True, "before": [541, 961], "after": [540, 960]})
+            elif self.path == "/window/guard":
+                state.window_guard_calls.append(body)
+                if "keepBottom" in body:
+                    state.keep_bottom = bool(body["keepBottom"])
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "keepBottom": state.keep_bottom,
+                        "sentToBottom": bool(body.get("sendToBottom", False)),
+                        "focused": bool(body.get("focus", False)),
+                        "taskbarRefreshed": bool(body.get("ensureTaskbar", False)),
+                    },
+                )
+            elif self.path == "/audio/mute":
+                state.muted = bool(body["muted"])
+                self._send_json(200, {"ok": True, "muted": state.muted, "sessionsUpdated": 1})
             elif self.path == "/call":
                 tname = body.get("name", "")
                 targs = body.get("arguments") or {}
@@ -1100,6 +1120,7 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
             with (
                 mock.patch.object(sys, "platform", "win32"),
                 mock.patch.object(client_mod, "cleanup_screenmanager_registry", return_value={"ok": True, "cleaned": True, "anomalies": ["landscape_resolution"]}) as m_lclean,
+                mock.patch.object(client_mod.GakuAutoToolsClient, "_config_keep_bottom_hint", return_value=False),
                 mock.patch.object(client_mod.subprocess, "Popen") as m_popen,
                 mock.patch.object(self.client, "health", side_effect=[GakuOfflineError("offline"), {"ok": True}]),
             ):
@@ -1108,6 +1129,61 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
                 self.assertTrue(lres["registryCleanup"]["cleaned"])
                 m_lclean.assert_called_once()
                 m_popen.assert_called_once()
+
+            # 6. launch_game(keep_bottom=True, mute=True) + MCP gaku_set_window_guard & gaku_set_mute
+            self.assertIn("keep_bottom", launch_props)
+            self.assertIn("mute", launch_props)
+            self.assertIn("gaku_set_window_guard", by_name)
+            self.assertIn("gaku_set_mute", by_name)
+
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(client_mod, "cleanup_screenmanager_registry", return_value={"ok": True, "cleaned": False}),
+                mock.patch.object(client_mod.subprocess, "Popen") as m_popen_bg,
+                mock.patch.object(self.client, "health", side_effect=[GakuOfflineError("offline"), {"ok": True}]),
+            ):
+                fake_si = type("FakeSI", (), {"dwFlags": 0, "wShowWindow": 0})
+                with (
+                    mock.patch.object(client_mod.subprocess, "STARTUPINFO", fake_si, create=True),
+                    mock.patch.object(client_mod.subprocess, "STARTF_USESHOWWINDOW", 1, create=True),
+                ):
+                    bg_res = self.client.launch_game(fake_exe, wait_s=5.0, keep_bottom=True, mute=True)
+                self.assertTrue(bg_res["ok"])
+                self.assertTrue(bg_res["windowGuard"]["keepBottom"])
+                self.assertTrue(bg_res["windowGuard"]["sentToBottom"])
+                self.assertTrue(bg_res["audioMute"]["muted"])
+                kw = m_popen_bg.call_args.kwargs
+                self.assertEqual(kw["env"]["GAKU_AUTOTOOLS_KEEP_BOTTOM"], "1")
+                self.assertEqual(kw["env"]["GAKU_AUTOTOOLS_MUTE"], "1")
+                self.assertEqual(kw["startupinfo"].wShowWindow, 4)
+
+            wg_rpc = handle_rpc(
+                self.client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 31,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "gaku_set_window_guard",
+                        "arguments": {"keep_bottom": False, "ensure_taskbar": True},
+                    },
+                },
+            )
+            wg_payload = json.loads(wg_rpc["result"]["content"][0]["text"])
+            self.assertFalse(wg_payload["keepBottom"])
+            self.assertTrue(wg_payload["taskbarRefreshed"])
+
+            mute_rpc = handle_rpc(
+                self.client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 32,
+                    "method": "tools/call",
+                    "params": {"name": "gaku_set_mute", "arguments": {"muted": False}},
+                },
+            )
+            mute_payload = json.loads(mute_rpc["result"]["content"][0]["text"])
+            self.assertFalse(mute_payload["muted"])
 
         import doctor as doctor_mod
         with mock.patch.object(

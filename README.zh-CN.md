@@ -22,7 +22,7 @@ GakuAutoTools 让 Antigravity、Claude、Codex、Cursor 或任何 MCP 客户端�
 ## 为什么用 GakuAutoTools
 
 - **不抢鼠标也不抢前台窗口**：`VirtualInput` 通过 `gakuloader.hooks` 将 `GetCursorPos` / `GetKeyState` / `GetAsyncKeyState` 隔离伪装在 Unity 窗口线程上，后台直接投递输入。
-- **从游戏未启动到任务完成的完整闭环**：配合 [Gaku-Mod-Tools/Mod-Directory](https://github.com/Gaku-Mod-Tools/Mod-Directory) 收录的可选第三方启动器，AI 可独立完成冷启动拉起、标题/更新/活动弹窗清理、业务流程执行、证据导出与温和退游，无需手动点 DMM。
+- **从游戏未启动到任务完成的完整闭环**：配合 [Gaku-Mod-Tools/Mod-Directory](https://github.com/Gaku-Mod-Tools/Mod-Directory) 收录的可选第三方启动器，AI 可独立完成冷启动拉起、标题/更新/活动弹窗清理、业务流程执行、证据导出与温和退游；支持参数化 `keep_bottom`（主窗口、调试控制台与 F1 面板保持桌面最底层不抢焦点）、`mute`（进程级 WASAPI 静音）及任务栏稳定性自愈，完全不打扰前台全屏应用或 IDE。
 - **读真实 Unity UI 树，省 Token 且免 Hook 冲突**：`Il2CppUiProbe` 在主线程按需遍历激活的 `Canvas`，输出去重紧凑文本、节点路径与矩形坐标，避免全屏盲猜。
 - **后台抓帧零 Base64 膨胀**：`/frame.raw` 输出原生二进制 BGR24 帧（已加载 `ScreenshotManager` 时复用其 Provider，未加载时懒挂载 D3D12 `Present`）；MCP 截图只返回落盘路径或纯数值差值。
 - **内置 F1 监控看板**：插件接入 `GakuLoader` F1 面板（Dear ImGui），内置绘制矢量 Icon 与版本号，实时展示 HTTP Server 监听状态、各子系统就绪度、Agent 活动状态与最近请求记录，并支持一键开关 `Input Guard`。

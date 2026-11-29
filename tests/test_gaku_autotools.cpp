@@ -14,9 +14,11 @@
 #include "../include/GakuPluginMetadata.h"
 #include "../include/GakuPaths.h"
 #include "../include/GakuAutoToolsRegistry.h"
+#include "../src/Config.hpp"
 #include "../src/JsonWriter.hpp"
 #include "../src/PresentCapture.hpp"
 #include "../src/ToolRegistry.hpp"
+#include "../src/WindowGuard.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -60,6 +62,15 @@ namespace
         void* detourGetCursorPos{nullptr};
         void* detourGetKeyState{nullptr};
         void* detourGetAsyncKeyState{nullptr};
+        void* detourShowWindow{nullptr};
+        void* detourSetWindowPos{nullptr};
+        void* detourSetForegroundWindow{nullptr};
+        int origShowWindowCalls{0};
+        int lastOrigShowCmd{-1};
+        int origSetWindowPosCalls{0};
+        HWND lastOrigInsertAfter{nullptr};
+        UINT lastOrigSwpFlags{0};
+        int origSetForegroundCalls{0};
 
         std::mutex mtMutex;
         std::deque<std::pair<GakuTaskFn, void*>> mainThreadQueue;
@@ -114,6 +125,27 @@ namespace
 
     SHORT WINAPI MockOrigGetKeyState(int) { return 0; }
     SHORT WINAPI MockOrigGetAsyncKeyState(int) { return 0; }
+    BOOL WINAPI MockOrigShowWindow(HWND, int cmd)
+    {
+        ++g_mock.origShowWindowCalls;
+        g_mock.lastOrigShowCmd = cmd;
+        return TRUE;
+    }
+    BOOL WINAPI MockOrigShowWindowAsync(HWND, int) { return TRUE; }
+    BOOL WINAPI MockOrigSetWindowPos(HWND, HWND after, int, int, int, int, UINT flags)
+    {
+        ++g_mock.origSetWindowPosCalls;
+        g_mock.lastOrigInsertAfter = after;
+        g_mock.lastOrigSwpFlags = flags;
+        return TRUE;
+    }
+    BOOL WINAPI MockOrigSetForegroundWindow(HWND)
+    {
+        ++g_mock.origSetForegroundCalls;
+        return TRUE;
+    }
+    BOOL WINAPI MockOrigBringWindowToTop(HWND) { return TRUE; }
+    HWND WINAPI MockOrigSetActiveWindow(HWND hwnd) { return hwnd; }
     HRESULT STDMETHODCALLTYPE MockOrigPresent(IDXGISwapChain*, UINT, UINT) { return S_OK; }
 
     GakuStatus MockHookAcquire(void*, void* target, void* detour, void** original)
@@ -140,6 +172,33 @@ namespace
         {
             g_mock.detourGetAsyncKeyState = detour;
             orig = reinterpret_cast<void*>(&MockOrigGetAsyncKeyState);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "ShowWindow")))
+        {
+            g_mock.detourShowWindow = detour;
+            orig = reinterpret_cast<void*>(&MockOrigShowWindow);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "ShowWindowAsync")))
+        {
+            orig = reinterpret_cast<void*>(&MockOrigShowWindowAsync);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "SetWindowPos")))
+        {
+            g_mock.detourSetWindowPos = detour;
+            orig = reinterpret_cast<void*>(&MockOrigSetWindowPos);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "SetForegroundWindow")))
+        {
+            g_mock.detourSetForegroundWindow = detour;
+            orig = reinterpret_cast<void*>(&MockOrigSetForegroundWindow);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "BringWindowToTop")))
+        {
+            orig = reinterpret_cast<void*>(&MockOrigBringWindowToTop);
+        }
+        else if (target == reinterpret_cast<void*>(GetProcAddress(u32, "SetActiveWindow")))
+        {
+            orig = reinterpret_cast<void*>(&MockOrigSetActiveWindow);
         }
         *original = orig;
         g_mock.hooks.push_back({target, detour, orig});
@@ -758,7 +817,7 @@ int main()
     // IMPORTANT: Neither Activate() nor OnRuntimeReady() may acquire Present hook eagerly!
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        assert(g_mock.hooks.size() == 3); // Only GetCursorPos, GetKeyState, GetAsyncKeyState
+        assert(g_mock.hooks.size() == 9); // 3 VirtualInput + 6 WindowGuard (zero Present hook)
     }
 
     // 1. Auth guard check
@@ -773,7 +832,7 @@ int main()
 
     auto status = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
     assert(status.statusCode == 200);
-    assert(status.body.find("\"toolCount\":7") != std::string::npos);
+    assert(status.body.find("\"toolCount\":9") != std::string::npos);
     assert(status.body.find("\"hookInstalled\":false") != std::string::npos);
     std::printf("[PASS] HTTP /health, /status, auth & zero eager Present hook\n");
 
@@ -949,10 +1008,10 @@ int main()
     assert(frameAlias.headers.find("X-Frame-Source: screenshotmanager") != std::string::npos);
     assert(frameAlias.body == frameRaw.body);
 
-    // Still NO Present hook acquired while frame provider is active
+    // Still NO Present hook acquired while frame provider is active (3 VirtualInput + 6 WindowGuard)
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        assert(g_mock.hooks.size() == 3);
+        assert(g_mock.hooks.size() == 9);
     }
 
     // 7. Unregister frame provider -> lazy self-owned Present hook acquired on /frame.raw
@@ -962,16 +1021,81 @@ int main()
     assert(frameFallback.statusCode == 503);
     {
         std::lock_guard<std::mutex> lock(g_mock.hookMutex);
-        // Lazy Present hook was acquired (3 VirtualInput + 1 Present)
-        assert(g_mock.hooks.size() == 4);
+        // Lazy Present hook was acquired (3 VirtualInput + 6 WindowGuard + 1 Present)
+        assert(g_mock.hooks.size() == 10);
     }
     auto statusAfter = HttpCall(testPort, "GET", "/status", "", "secret-test-token");
     assert(statusAfter.statusCode == 200);
     assert(statusAfter.body.find("\"hookInstalled\":true") != std::string::npos);
+    assert(statusAfter.body.find("\"windowGuard\":") != std::string::npos);
+    assert(statusAfter.body.find("\"audioMute\":") != std::string::npos);
     assert(statusAfter.body.find("\"agent\":") != std::string::npos);
     assert(statusAfter.body.find("\"totalRequests\":") != std::string::npos);
     assert(desc.onDesktopUi != nullptr);
     std::printf("[PASS] Frame provider delegation, Agent telemetry, DesktopUi callback & lazy PresentCapture fallback\n");
+
+    // 7b. WindowGuard (no-focus HWND_BOTTOM + taskbar ex-style) & AudioMuteGuard HTTP routes
+    {
+        // Strip WS_EX_APPWINDOW / add WS_EX_TOOLWINDOW on mock Unity window, then call ensureTaskbar
+        const HWND uh = g_mock.unityHwnd.load();
+        SetWindowLongPtrW(uh, GWL_EXSTYLE, (GetWindowLongPtrW(uh, GWL_EXSTYLE) & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW);
+
+        auto wgEnable = HttpCall(testPort, "POST", "/window/guard",
+            R"({"keepBottom":true,"sendToBottom":true,"ensureTaskbar":true})", "secret-test-token");
+        assert(wgEnable.statusCode == 200);
+        assert(wgEnable.body.find("\"keepBottom\":true") != std::string::npos);
+        assert(wgEnable.body.find("\"taskbarRefreshed\":true") != std::string::npos);
+
+        const LONG_PTR exAfter = GetWindowLongPtrW(uh, GWL_EXSTYLE);
+        assert((exAfter & WS_EX_APPWINDOW) != 0);
+        assert((exAfter & WS_EX_TOOLWINDOW) == 0);
+
+        g_mock.origShowWindowCalls = 0;
+        g_mock.lastOrigShowCmd = -1;
+        g_mock.origSetForegroundCalls = 0;
+        g_mock.origSetWindowPosCalls = 0;
+        g_mock.lastOrigInsertAfter = nullptr;
+        g_mock.lastOrigSwpFlags = 0;
+
+        auto showDetour = reinterpret_cast<BOOL(WINAPI*)(HWND, int)>(g_mock.detourShowWindow);
+        auto fgDetour = reinterpret_cast<BOOL(WINAPI*)(HWND)>(g_mock.detourSetForegroundWindow);
+        auto swpDetour = reinterpret_cast<BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT)>(g_mock.detourSetWindowPos);
+        assert(showDetour && fgDetour && swpDetour);
+
+        showDetour(uh, SW_SHOW);
+        assert(g_mock.origShowWindowCalls == 1);
+        assert(g_mock.lastOrigShowCmd == SW_SHOWNOACTIVATE);
+
+        fgDetour(uh);
+        assert(g_mock.origSetForegroundCalls == 0);
+
+        swpDetour(uh, HWND_TOP, 0, 0, 100, 100, SWP_NOMOVE | SWP_NOSIZE);
+        assert(g_mock.lastOrigInsertAfter == HWND_BOTTOM);
+        assert((g_mock.lastOrigSwpFlags & SWP_NOACTIVATE) != 0);
+
+        auto wgDisable = HttpCall(testPort, "POST", "/window/guard", R"({"keepBottom":false})", "secret-test-token");
+        assert(wgDisable.statusCode == 200);
+        assert(wgDisable.body.find("\"keepBottom\":false") != std::string::npos);
+
+        auto muteOn = HttpCall(testPort, "POST", "/audio/mute", R"({"muted":true})", "secret-test-token");
+        assert(muteOn.statusCode == 200);
+        assert(muteOn.body.find("\"muted\":true") != std::string::npos);
+
+        auto muteOff = HttpCall(testPort, "POST", "/audio/mute", R"({"muted":false})", "secret-test-token");
+        assert(muteOff.statusCode == 200);
+        assert(muteOff.body.find("\"muted\":false") != std::string::npos);
+
+        // Config env override verification
+        SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_KEEP_BOTTOM", L"1");
+        SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_MUTE", L"true");
+        std::string cfgErr;
+        const GakuAutoTools::AutoToolsConfig parsedCfg = GakuAutoTools::LoadConfig({}, cfgErr);
+        assert(parsedCfg.keepBottomOnStartup);
+        assert(parsedCfg.muteOnStartup);
+        SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_KEEP_BOTTOM", nullptr);
+        SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_MUTE", nullptr);
+    }
+    std::printf("[PASS] WindowGuard (taskbar fix + keep-bottom hooks), AudioMuteGuard & Config env flags\n");
 
     // 8. Unregister owner removes dynamic plugin tools
     assert(g_mock.registry.unregisterOwner(g_mock.registry.context, "gakumotion") == GAKU_OK);

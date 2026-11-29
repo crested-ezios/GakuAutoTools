@@ -960,6 +960,37 @@ class GakuAutoToolsClient:
             self.recorder.record("set_input_guard", {"enabled": bool(enabled)}, ok=bool(res.get("ok", True)))
         return res
 
+    def set_window_guard(
+        self,
+        *,
+        keep_bottom: bool | None = None,
+        send_to_bottom: bool = False,
+        focus: bool = False,
+        ensure_taskbar: bool = False,
+        target: str = "game",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if keep_bottom is not None:
+            payload["keepBottom"] = bool(keep_bottom)
+        if send_to_bottom:
+            payload["sendToBottom"] = True
+        if focus:
+            payload["focus"] = True
+        if ensure_taskbar:
+            payload["ensureTaskbar"] = True
+        if target:
+            payload["target"] = str(target)
+        res = self._json("POST", "/window/guard", json_body=payload)
+        if not self.recorder.in_internal_probe:
+            self.recorder.record("set_window_guard", payload, ok=bool(res.get("ok", True)))
+        return res
+
+    def set_mute(self, muted: bool) -> dict[str, Any]:
+        res = self._json("POST", "/audio/mute", json_body={"muted": bool(muted)})
+        if not self.recorder.in_internal_probe:
+            self.recorder.record("set_mute", {"muted": bool(muted)}, ok=bool(res.get("ok", True)))
+        return res
+
     def fit_window(self) -> dict[str, Any]:
         res = self._json("POST", "/window/fit", json_body={})
         if not self.recorder.in_internal_probe:
@@ -1655,12 +1686,159 @@ class GakuAutoToolsClient:
             "error": f"Game still reachable after {total_wait:.1f}s ({out_txt or err_txt})",
         }
 
+    @staticmethod
+    def _resolve_shortcut_win32(lnk_path: Path) -> tuple[Path, str, Path] | None:
+        if sys.platform != "win32":
+            return None
+        ps_cmd = (
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:GAKU_LNK_PATH); "
+            "[pscustomobject]@{t=$s.TargetPath;a=$s.Arguments;w=$s.WorkingDirectory} | "
+            "ConvertTo-Json -Compress"
+        )
+        env = dict(os.environ)
+        env["GAKU_LNK_PATH"] = str(lnk_path)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        try:
+            cp = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                creationflags=flags,
+                check=False,
+            )
+            if cp.returncode != 0 or not cp.stdout.strip():
+                return None
+            data = json.loads(cp.stdout.strip())
+            tgt = str(data.get("t") or "").strip()
+            if not tgt:
+                return None
+            args = str(data.get("a") or "").strip()
+            wd = str(data.get("w") or "").strip()
+            tgt_path = Path(tgt)
+            work_dir = Path(wd) if wd else tgt_path.parent
+            return tgt_path, args, work_dir
+        except Exception:
+            return None
+
+    @staticmethod
+    def _collect_pid_tree(root_pid: int) -> set[int]:
+        pids: set[int] = {int(root_pid)}
+        if sys.platform != "win32" or root_pid <= 0:
+            return pids
+        try:
+            k32 = ctypes.windll.kernel32
+
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wt.DWORD),
+                    ("cntUsage", wt.DWORD),
+                    ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wt.DWORD),
+                    ("cntThreads", wt.DWORD),
+                    ("th32ParentProcessID", wt.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wt.DWORD),
+                    ("szExeFile", wt.WCHAR * 260),
+                ]
+
+            snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if not snap or snap == ctypes.c_void_p(-1).value:
+                return pids
+            try:
+                pe = PROCESSENTRY32W()
+                pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                edges: list[tuple[int, int]] = []
+                if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                    while True:
+                        edges.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID)))
+                        if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                            break
+                grew = True
+                while grew:
+                    grew = False
+                    for pid, ppid in edges:
+                        if ppid in pids and pid not in pids:
+                            pids.add(pid)
+                            grew = True
+            finally:
+                k32.CloseHandle(snap)
+        except Exception:
+            pass
+        return pids
+
+    @classmethod
+    def _suppress_pid_windows_to_bottom(cls, root_pid: int, restore_fg: int = 0) -> int:
+        if sys.platform != "win32" or root_pid <= 0:
+            return 0
+        try:
+            u32 = ctypes.windll.user32
+            owned_pids = cls._collect_pid_tree(root_pid)
+            pushed = 0
+            fg = int(u32.GetForegroundWindow() or 0)
+            fg_owned = False
+
+            HWND_BOTTOM = wt.HWND(1)
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOACTIVATE = 0x0010
+            SW_SHOWNOACTIVATE = 4
+
+            @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+            def _enum(hwnd: int, _lp: int) -> bool:
+                nonlocal pushed, fg_owned
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                pid = wt.DWORD(0)
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if int(pid.value) in owned_pids:
+                    if int(hwnd) == fg:
+                        fg_owned = True
+                    if u32.IsIconic(hwnd):
+                        u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                    if u32.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE):
+                        pushed += 1
+                return True
+
+            u32.EnumWindows(_enum, 0)
+            if fg_owned and restore_fg and u32.IsWindow(wt.HWND(restore_fg)):
+                restore_pid = wt.DWORD(0)
+                u32.GetWindowThreadProcessId(wt.HWND(restore_fg), ctypes.byref(restore_pid))
+                if int(restore_pid.value) not in owned_pids:
+                    u32.SetForegroundWindow(wt.HWND(restore_fg))
+            return pushed
+        except Exception:
+            return 0
+
+    @classmethod
+    def _config_keep_bottom_hint(cls) -> bool:
+        env_raw = os.environ.get("GAKU_AUTOTOOLS_KEEP_BOTTOM", "").strip().lower()
+        if env_raw in ("1", "true", "yes", "on"):
+            return True
+        if env_raw in ("0", "false", "no", "off"):
+            return False
+        try:
+            local_root = discover_game_paths().get("localRoot") or ""
+            if local_root:
+                cfg_path = Path(local_root) / "Configs" / "gaku.autotools" / "config.json"
+                if cfg_path.is_file():
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(cfg, dict):
+                        return bool(cfg.get("keepBottomOnStartup", False))
+        except Exception:
+            pass
+        return False
+
     def launch_game(
         self,
         target_path: str | Path,
         *,
         wait_s: float = 60.0,
         cleanup_registry: bool = True,
+        keep_bottom: bool | None = None,
+        mute: bool | None = None,
     ) -> dict[str, Any]:
         target = Path(target_path)
         if not target.exists():
@@ -1679,26 +1857,97 @@ class GakuAutoToolsClient:
         else:
             reg_cleanup = cleanup_screenmanager_registry()
 
-        if target.suffix.lower() == ".lnk":
-            os.startfile(str(target))
-        else:
-            flags = 0
-            if sys.platform == "win32":
-                flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
-                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
-                )
-            subprocess.Popen([str(target)], cwd=str(target.parent), creationflags=flags)
+        effective_pre_bottom = bool(keep_bottom) if keep_bottom is not None else self._config_keep_bottom_hint()
+
+        child_env = dict(os.environ)
+        if keep_bottom is not None:
+            child_env["GAKU_AUTOTOOLS_KEEP_BOTTOM"] = "1" if keep_bottom else "0"
+        if mute is not None:
+            child_env["GAKU_AUTOTOOLS_MUTE"] = "1" if mute else "0"
+
+        prev_fg = 0
+        if sys.platform == "win32" and effective_pre_bottom:
+            try:
+                prev_fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+            except Exception:
+                prev_fg = 0
+
+        launched_pid = 0
+        if not already_online:
+            resolved_shortcut = (
+                self._resolve_shortcut_win32(target)
+                if (target.suffix.lower() == ".lnk" and (effective_pre_bottom or mute is not None))
+                else None
+            )
+            if target.suffix.lower() == ".lnk" and resolved_shortcut is None:
+                os.startfile(str(target))
+            else:
+                flags = 0
+                startupinfo = None
+                if sys.platform == "win32":
+                    flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+                        subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+                    )
+                    if effective_pre_bottom:
+                        startupinfo = subprocess.STARTUPINFO()
+                        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+                        startupinfo.wShowWindow = 4  # SW_SHOWNOACTIVATE
+
+                if resolved_shortcut is not None:
+                    exe_path, raw_args, work_dir = resolved_shortcut
+                    cmd: Any = f'"{exe_path}" {raw_args}'.strip()
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(work_dir),
+                        env=child_env,
+                        startupinfo=startupinfo,
+                        creationflags=flags,
+                    )
+                else:
+                    proc = subprocess.Popen(
+                        [str(target)],
+                        cwd=str(target.parent),
+                        env=child_env,
+                        startupinfo=startupinfo,
+                        creationflags=flags,
+                    )
+                raw_pid = getattr(proc, "pid", None)
+                if isinstance(raw_pid, int) and raw_pid > 0:
+                    launched_pid = raw_pid
 
         deadline = time.monotonic() + max(1.0, wait_s)
+        pre_guard_until = time.monotonic() + 4.0
         last_err: str = "waiting"
         while time.monotonic() < deadline:
+            if effective_pre_bottom and launched_pid > 0 and time.monotonic() < pre_guard_until:
+                self._suppress_pid_windows_to_bottom(launched_pid, restore_fg=prev_fg)
             try:
                 h = self.health()
                 if h.get("ok"):
-                    return {"ok": True, "launched": str(target), "health": h, "registryCleanup": reg_cleanup}
+                    win_res = None
+                    mute_res = None
+                    if keep_bottom is not None:
+                        win_res = self.set_window_guard(
+                            keep_bottom=bool(keep_bottom),
+                            send_to_bottom=bool(keep_bottom),
+                        )
+                    if mute is not None:
+                        mute_res = self.set_mute(bool(mute))
+                    out: dict[str, Any] = {
+                        "ok": True,
+                        "launched": str(target),
+                        "alreadyOnline": already_online,
+                        "health": h,
+                        "registryCleanup": reg_cleanup,
+                    }
+                    if win_res is not None:
+                        out["windowGuard"] = win_res
+                    if mute_res is not None:
+                        out["audioMute"] = mute_res
+                    return out
             except GakuClientError as e:
                 last_err = str(e)
-            time.sleep(0.5)
+            time.sleep(0.08 if (effective_pre_bottom and time.monotonic() < pre_guard_until) else 0.5)
         return {
             "ok": False,
             "error": f"Timed out waiting {wait_s:.0f}s for GakuAutoTools: {last_err}",

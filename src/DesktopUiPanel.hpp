@@ -34,11 +34,26 @@ namespace GakuAutoTools
         int clientHeight{0};
         bool virtualInputHooks{false};
         bool inputGuard{false};
+        bool windowGuardHooks{false};
+        bool keepBottom{false};
+        bool audioMuted{false};
+        uint64_t taskbarEnsureCount{0};
+        uint64_t blockedFocusSteals{0};
         bool frameProviderRegistered{false};
         std::string frameProviderOwner;
         bool presentHookInstalled{false};
         uint32_t registeredTools{0};
         AgentTelemetrySnapshot telemetry;
+    };
+
+    struct DesktopUiPanelActions
+    {
+        bool toggleInputGuard{false};
+        bool toggleKeepBottom{false};
+        bool toggleMute{false};
+        bool sendToBottom{false};
+        bool refreshTaskbar{false};
+        bool clearTelemetry{false};
     };
 
     /**
@@ -127,16 +142,14 @@ namespace GakuAutoTools
 
     /**
      * Render the GakuAutoTools status dashboard inside GakuLoader's F1 Desktop UI panel.
-     * Returns true for requested state actions via outToggleGuard / outClearTelemetry.
+     * Reports requested user actions via outActions.
      */
     inline void RenderDesktopUiPanel(const GakuDesktopUiService& desktopUi,
                                      const GakuAppearanceService* appearance,
                                      const DesktopUiPanelModel& model,
-                                     bool& outToggleGuard,
-                                     bool& outClearTelemetry)
+                                     DesktopUiPanelActions& outActions)
     {
-        outToggleGuard = false;
-        outClearTelemetry = false;
+        outActions = {};
         if (!desktopUi.bind) return;
 
         const GakuImGuiAbi abi{
@@ -272,15 +285,36 @@ namespace GakuAutoTools
             ImGui::Text("Frame Source: Lazy D3D12 Present (%s)",
                         model.presentHookInstalled ? "Hook Installed" : "Standby");
 
+        ImGui::Text("Window Guard: %s (Hooks: %s, Taskbar fixes: %llu, Blocked steals: %llu)  |  Audio: %s",
+                    model.keepBottom ? "Keep Bottom" : "Normal",
+                    model.windowGuardHooks ? "Active" : "Partial",
+                    static_cast<unsigned long long>(model.taskbarEnsureCount),
+                    static_cast<unsigned long long>(model.blockedFocusSteals),
+                    model.audioMuted ? "Muted" : "Audible");
+
         ImGui::Spacing();
         bool guard = model.inputGuard;
         if (ImGui::Checkbox("Input Guard (suppress physical mouse LMB on Unity thread)", &guard))
-            outToggleGuard = true;
+            outActions.toggleInputGuard = true;
 
+        bool keepBot = model.keepBottom;
+        if (ImGui::Checkbox("Keep Bottom (No-Focus Z-Order for Game/Console/Panel)", &keepBot))
+            outActions.toggleKeepBottom = true;
+
+        ImGui::SameLine();
+        bool muted = model.audioMuted;
+        if (ImGui::Checkbox("Mute Audio (WASAPI)", &muted))
+            outActions.toggleMute = true;
+
+        if (ImGui::Button("Send All to Bottom"))
+            outActions.sendToBottom = true;
+        ImGui::SameLine();
+        if (ImGui::Button("Refresh Taskbar"))
+            outActions.refreshTaskbar = true;
         ImGui::SameLine();
         ImGui::BeginDisabled(model.telemetry.recent.empty());
         if (ImGui::Button("Clear Recent"))
-            outClearTelemetry = true;
+            outActions.clearTelemetry = true;
         ImGui::EndDisabled();
 
         if (!model.telemetry.recent.empty())

@@ -36,7 +36,9 @@ Optional native config file: `<game>\GakuLoader\Configs\gaku.autotools\config.js
   "port": 17170,
   "token": "",
   "enableVirtualInput": true,
-  "enableUiProbe": true
+  "enableUiProbe": true,
+  "keepBottomOnStartup": false,
+  "muteOnStartup": false
 }
 ```
 
@@ -52,6 +54,8 @@ Optional native config file: `<game>\GakuLoader\Configs\gaku.autotools\config.js
 | `GAKU_AUTOTOOLS_URL` | Override full base URL (default `http://127.0.0.1:17170`) |
 | `GAKU_AUTOTOOLS_PORT` | Override port used by both DLL and Python client |
 | `GAKU_AUTOTOOLS_TOKEN` | Optional `X-Gaku-Token` auth header |
+| `GAKU_AUTOTOOLS_KEEP_BOTTOM` | `1`/`true` keeps Unity, debug console, and F1 panel at `HWND_BOTTOM` on startup without stealing focus |
+| `GAKU_AUTOTOOLS_MUTE` | `1`/`true` mutes `gakumas.exe` and child WASAPI audio sessions on startup |
 | `GAKU_GAME_ROOT` | Explicit game folder containing `gakumas.exe` / `GakuLoader` |
 | `GAKU_LOADER_ROOT` | Explicit `GakuLoader` folder |
 | `GAKU_LOADER_PLUGINS` | Explicit `GakuLoader/plugins` folder for `-Deploy` |

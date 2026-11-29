@@ -88,7 +88,7 @@ $obj = Join-Path $objDir 'test_gaku_autotools.obj'
 & $cl /nologo /std:c++20 /utf-8 /O2 /EHsc /MT /W3 /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /DNOMINMAX `
     "-I$(Join-Path $repo 'include')" "-I$(Join-Path $repo 'src')" `
     (Join-Path $PSScriptRoot 'test_gaku_autotools.cpp') `
-    "/Fo:$obj" '/link' "/OUT:$exe" ws2_32.lib user32.lib gdi32.lib
+    "/Fo:$obj" '/link' "/OUT:$exe" ws2_32.lib user32.lib gdi32.lib ole32.lib shell32.lib
 if ($LASTEXITCODE -ne 0) { throw "test_gaku_autotools compile failed" }
 
 Push-Location $repo

@@ -6,7 +6,7 @@
 
 | Tool | Key Arguments | Behavior |
 |---|---|---|
-| `gaku_launch_game` | `target_path?`, `wait_s=60`, `profile?`, `ini_path?` | Switches `gakuloader.ini` (`debug` / `hiro`), cleans landscape `Screenmanager` registry residue, launches game, waits for `/health` |
+| `gaku_launch_game` | `target_path?`, `wait_s=60`, `profile?`, `ini_path?`, `keep_bottom?`, `mute?` | Switches `gakuloader.ini` (`debug` / `hiro`), cleans landscape `Screenmanager` registry residue, launches game (optionally at `HWND_BOTTOM` without focus steal and muted via WASAPI), waits for `/health` |
 | `gaku_stop_game` | `wait_s=10`, `force=true`, `process_name="gakumas.exe"` | Attempts graceful exit first (`WM_CLOSE` / `QuitGuard`), falls back to `taskkill /F`, cleans Unity `Screenmanager` residue, waits offline |
 | `gaku_status` | `{}` | Queries `/status` (`runtimeReady`, `windowFound`, `clientWidth/Height`, `frameProvider`, `presentCapture`, resolved paths) |
 | `gaku_ui_snapshot` | `filter=""`, `include_buttons=false`, `compact=true`, `limit=80`, `include_paths=false`, `include_rect=false`, `include_offscreen=false`, `timeout_ms?` | Reads active visible `Canvas` texts and `Selectable` controls; compact mode dedupes and shrinks paths |
@@ -15,6 +15,8 @@
 | `gaku_wait_for` | `active_scene=""`, `top_screen=""`, `ui_text=""`, `motion_ready?`, `actor_ready?`, `physics_ready?`, `delta_ticks=0`, `timeout_s=15`, `poll_ms=400` | Polls until scene, `topScreen`, text, `GakuMotion`, actor, physics, or tick progress satisfies conditions |
 | `gaku_swipe` | `x1`, `y1`, `x2`, `y2`, `duration_ms=300`, `hold_ms=0`, `fps=60`, `activate=false` | Virtual cursor swipe with endpoint `hold_ms` to suppress scroll inertia |
 | `gaku_set_input_guard` | `enabled` | Suppresses physical `VK_LBUTTON` polling on Unity's thread during automated sessions |
+| `gaku_set_window_guard` | `keep_bottom?`, `send_to_bottom=false`, `focus=false`, `ensure_taskbar=false`, `target="game"` | Controls no-focus `HWND_BOTTOM` guard for Unity/console/F1 panel, sinks windows, focuses a target window, or refreshes taskbar registration |
+| `gaku_set_mute` | `muted` | Mutes or unmutes all WASAPI audio sessions belonging to `gakumas.exe` and its child processes |
 | `gaku_fit_window` | `width?`, `height?` | Fits Unity client area cleanly to 9:16 work area (or resizes explicitly) |
 | `gaku_capture_window` | `output_dir?`, `name?`, `method="auto"` (`auto\|present\|maafw\|gdi`) | Saves full 2D+3D PNG to disk and returns file path, dimensions, `frameSource`, and `unityFrame` |
 | `gaku_capture_diff` | `delay_ms=1000`, `threshold=10`, `method="auto"`, `rois?`, `save_images=false`, `output_dir?`, `name_prefix="diff"`, `require_same_source=false`, `include_motion_context=false` | Captures two frames and returns numeric `meanAbsDiff` / `maxAbsDiff` / `gtThresholdPct` + frame provenance metadata |
@@ -50,5 +52,7 @@ Optional header `X-Gaku-Token` is checked on all routes when a non-empty token i
 - `POST /input/tap` — Body `{"x": int, "y": int, "holdMs": int, "activate": bool}`
 - `POST /input/swipe` — Body `{"x1": int, "y1": int, "x2": int, "y2": int, "durationMs": int, "holdMs": int, "fps": int, "activate": bool}`
 - `POST /input/guard` — Body `{"enabled": bool}`
+- `POST /window/guard` — Body `{"keepBottom"?: bool, "sendToBottom"?: bool, "focus"?: bool, "ensureTaskbar"?: bool, "target"?: "game|panel|console"}`
+- `POST /audio/mute` — Body `{"muted": bool}`
 - `POST /window/fit` / `POST /window/resize` — 9:16 fit or explicit `{"width": int, "height": int}`
 - `GET /frame.raw` (legacy alias `GET /frame/bgr`) — Query `width`, `height`; returns raw BGR24 bytes with `X-Frame-Width`, `X-Frame-Height`, `X-Frame-Format: bgr24`, `X-Unity-Frame`, and `X-Frame-Source` (`present` or provider name such as `screenshotmanager`)

@@ -56,7 +56,7 @@ def _static_tool_defs() -> list[dict[str, Any]]:
     return [
         {
             "name": "gaku_launch_game",
-            "description": "Optionally switch gakuloader.ini profile ('debug' or 'hiro'), clean stale Screenmanager landscape/corrupt registry residue, and launch the game.",
+            "description": "Optionally switch gakuloader.ini profile ('debug' or 'hiro'), clean stale Screenmanager landscape/corrupt registry residue, and launch the game with optional keep_bottom (no-focus HWND_BOTTOM for game/console/F1 panel) and mute flags.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -65,6 +65,8 @@ def _static_tool_defs() -> list[dict[str, Any]]:
                     "profile": {"type": "string", "enum": ["debug", "hiro"]},
                     "ini_path": {"type": "string"},
                     "cleanup_registry": {"type": "boolean", "default": True},
+                    "keep_bottom": {"type": "boolean", "description": "If true, keep Unity window, debug console, and F1 panel at HWND_BOTTOM without stealing focus."},
+                    "mute": {"type": "boolean", "description": "If true, mute all WASAPI audio sessions for the game process and its children."},
                 },
             },
         },
@@ -187,6 +189,29 @@ def _static_tool_defs() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {"enabled": {"type": "boolean"}},
                 "required": ["enabled"],
+            },
+        },
+        {
+            "name": "gaku_set_window_guard",
+            "description": "Configure no-focus HWND_BOTTOM guard for Unity window, debug console, and F1 panel, push windows to bottom, bring one into focus, or refresh the Windows taskbar entry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "keep_bottom": {"type": "boolean"},
+                    "send_to_bottom": {"type": "boolean", "default": False},
+                    "focus": {"type": "boolean", "default": False},
+                    "ensure_taskbar": {"type": "boolean", "default": False},
+                    "target": {"type": "string", "enum": ["game", "panel", "console"], "default": "game"},
+                },
+            },
+        },
+        {
+            "name": "gaku_set_mute",
+            "description": "Mute or unmute all WASAPI audio sessions belonging to the game process and its children (e.g. WebView2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"muted": {"type": "boolean"}},
+                "required": ["muted"],
             },
         },
         {
@@ -479,6 +504,8 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
                 Path(raw_target),
                 wait_s=float(a.get("wait_s", 60.0)),
                 cleanup_registry=bool(a.get("cleanup_registry", True)),
+                keep_bottom=bool(a["keep_bottom"]) if ("keep_bottom" in a and a["keep_bottom"] is not None) else None,
+                mute=bool(a["mute"]) if ("mute" in a and a["mute"] is not None) else None,
             )
             if profile_res is not None:
                 res["profile"] = profile_res
@@ -586,6 +613,18 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
 
         if name == "gaku_set_input_guard":
             return client.set_input_guard(bool(a["enabled"])), False
+
+        if name == "gaku_set_window_guard":
+            return client.set_window_guard(
+                keep_bottom=bool(a["keep_bottom"]) if ("keep_bottom" in a and a["keep_bottom"] is not None) else None,
+                send_to_bottom=bool(a.get("send_to_bottom", False)),
+                focus=bool(a.get("focus", False)),
+                ensure_taskbar=bool(a.get("ensure_taskbar", False)),
+                target=str(a.get("target", "game")),
+            ), False
+
+        if name == "gaku_set_mute":
+            return client.set_mute(bool(a["muted"])), False
 
         if name == "gaku_fit_window":
             w = a.get("width")

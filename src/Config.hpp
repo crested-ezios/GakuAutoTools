@@ -10,6 +10,8 @@
 #include <windows.h>
 #include "GkJsonLite.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -26,7 +28,31 @@ namespace GakuAutoTools
         std::string token;
         bool enableVirtualInput{true};
         bool enableUiProbe{true};
+        bool keepBottomOnStartup{false};
+        bool muteOnStartup{false};
     };
+
+    inline bool ParseEnvBool(const std::string& raw, bool& outValue)
+    {
+        std::string lower;
+        lower.reserve(raw.size());
+        for (unsigned char ch : raw)
+        {
+            if (!std::isspace(ch))
+                lower.push_back(static_cast<char>(std::tolower(ch)));
+        }
+        if (lower == "1" || lower == "true" || lower == "yes" || lower == "on")
+        {
+            outValue = true;
+            return true;
+        }
+        if (lower == "0" || lower == "false" || lower == "no" || lower == "off")
+        {
+            outValue = false;
+            return true;
+        }
+        return false;
+    }
 
     inline std::string ReadEnvUtf8(const wchar_t* name)
     {
@@ -72,6 +98,8 @@ namespace GakuAutoTools
                             cfg.token = root.StringPath("token", cfg.token);
                             cfg.enableVirtualInput = root.BoolPath("enableVirtualInput", cfg.enableVirtualInput);
                             cfg.enableUiProbe = root.BoolPath("enableUiProbe", cfg.enableUiProbe);
+                            cfg.keepBottomOnStartup = root.BoolPath("keepBottomOnStartup", cfg.keepBottomOnStartup);
+                            cfg.muteOnStartup = root.BoolPath("muteOnStartup", cfg.muteOnStartup);
                         }
                         else
                         {
@@ -94,6 +122,15 @@ namespace GakuAutoTools
         const std::string envToken = ReadEnvUtf8(L"GAKU_AUTOTOOLS_TOKEN");
         if (!envToken.empty())
             cfg.token = envToken;
+
+        bool parsedBool = false;
+        const std::string envKeepBottom = ReadEnvUtf8(L"GAKU_AUTOTOOLS_KEEP_BOTTOM");
+        if (!envKeepBottom.empty() && ParseEnvBool(envKeepBottom, parsedBool))
+            cfg.keepBottomOnStartup = parsedBool;
+
+        const std::string envMute = ReadEnvUtf8(L"GAKU_AUTOTOOLS_MUTE");
+        if (!envMute.empty() && ParseEnvBool(envMute, parsedBool))
+            cfg.muteOnStartup = parsedBool;
 
         // Enforce loopback-only binding for safety.
         cfg.host = "127.0.0.1";
