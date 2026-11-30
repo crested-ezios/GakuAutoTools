@@ -4,8 +4,8 @@
 #       files without a BOM using the ANSI code page.
 #
 # tools/check_contract_headers.ps1 -- verify SHA256 parity of vendored SDK
-# contract headers against sibling GakuLoader, GakuMotion, and ScreenshotManager
-# checkouts. Missing sibling checkouts are skipped cleanly.
+# contract headers against sibling GakuLoader-API/GakuLoader, GakuMotion, and
+# ScreenshotManager checkouts. Missing sibling checkouts are skipped cleanly.
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check_contract_headers.ps1
@@ -29,9 +29,16 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 $RepoRoot = [IO.Path]::GetFullPath($RepoRoot)
 
 if ([string]::IsNullOrWhiteSpace($LoaderIncludeRoot)) {
+    $apiLoader = [IO.Path]::GetFullPath((Join-Path $RepoRoot '..\GakuLoader-API\include'))
     $mainLoader = [IO.Path]::GetFullPath((Join-Path $RepoRoot '..\GakuLoader\main\include'))
     $devLoader = [IO.Path]::GetFullPath((Join-Path $RepoRoot '..\GakuLoader\dev\include'))
-    $LoaderIncludeRoot = if (Test-Path -LiteralPath $mainLoader -PathType Container) { $mainLoader } else { $devLoader }
+    $LoaderIncludeRoot = if (Test-Path -LiteralPath $apiLoader -PathType Container) {
+        $apiLoader
+    } elseif (Test-Path -LiteralPath $mainLoader -PathType Container) {
+        $mainLoader
+    } else {
+        $devLoader
+    }
 }
 if ([string]::IsNullOrWhiteSpace($MotionIncludeRoot)) {
     $MotionIncludeRoot = [IO.Path]::GetFullPath((Join-Path $RepoRoot '..\GakuMotion\dev\include'))
