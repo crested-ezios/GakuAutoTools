@@ -6,8 +6,8 @@
 
 | Tool | Key Arguments | Behavior |
 |---|---|---|
-| `gaku_launch_game` | `target_path?`, `wait_s=60`, `profile?`, `ini_path?`, `keep_bottom?`, `mute?` | Switches `gakuloader.ini` (`debug` / `hiro`), cleans landscape `Screenmanager` registry residue, launches game (optionally at `HWND_BOTTOM` without focus steal and muted via WASAPI), waits for `/health` |
-| `gaku_stop_game` | `wait_s=10`, `force=true`, `process_name="gakumas.exe"` | Attempts graceful exit first (`WM_CLOSE` / `QuitGuard`), falls back to `taskkill /F`, cleans Unity `Screenmanager` residue, waits offline |
+| `gaku_launch_game` | `target_path?`, `wait_s=60`, `profile?`, `ini_path?`, `cleanup_registry=true`, `keep_bottom?`, `mute?` | Switches `gakuloader.ini` (`debug` / `hiro`), optionally cleans landscape `Screenmanager` registry residue, launches game (optionally at `HWND_BOTTOM` without focus steal and muted via WASAPI), waits for `/health` |
+| `gaku_stop_game` | `wait_s=10`, `force=false`, `force_fallback=true`, `cleanup_registry=true`, `process_name="gakumas.exe"` | Attempts graceful exit first (`WM_CLOSE` / `QuitGuard`), optionally falls back to `taskkill /F` when `force_fallback=true`, optionally cleans Unity `Screenmanager` residue, waits offline |
 | `gaku_status` | `{}` | Queries `/status` (`runtimeReady`, `windowFound`, `clientWidth/Height`, `frameProvider`, `presentCapture`, resolved paths) |
 | `gaku_ui_snapshot` | `filter=""`, `include_buttons=false`, `compact=true`, `limit=80`, `include_paths=false`, `include_rect=false`, `include_offscreen=false`, `timeout_ms?` | Reads active visible `Canvas` texts and `Selectable` controls; compact mode dedupes and shrinks paths |
 | `gaku_tap` | `x`, `y`, `hold_ms=60`, `activate=false`, `wait_ms=0` | Sends in-process virtual cursor tap at client coordinates `(x, y)` |
