@@ -36,6 +36,8 @@
 
 Plugins call `GakuAutoToolsRegistryV1::registerTool` (`include/GakuAutoToolsRegistry.h`). `gaku_mcp_server.py` automatically exposes each non-`base.*` tool as `gaku_<sanitized_name>` (plus alias `screenshot.capture_3d` → `gaku_screenshot_3d`) and emits `notifications/tools/list_changed` whenever plugins load or unload.
 
+Because GakuAutoTools acts as a plugin-agnostic host registry, **GakuAutoTools does not maintain manuals or constraint docs for external plugins' dynamic tools**. Each plugin owns and documents its own registered tools, parameter semantics, and runtime boundaries (for example, `GakuMotion` maintains `docs/MCP_TOOLS.md` and `docs/CONTROL_API_V1.md` in its own repository); at runtime, call `gaku_tools` (or `GET /tools`) to inspect live tool names, descriptions, and `inputSchema` definitions.
+
 Default safety rule in `python/client.py`: `DANGER_KEYWORDS` blocks `tap_text` and `tap_node` calls matching `ジュエル`, `購入`, `課金`, `有償`, `宝石`, `破棄`, `リタイア`, `放弃`, `重置`, `清除缓存`, `清除全部缓存`, `删除本地数据`, and `データ削除` unless `allow_danger=True`.
 
 ---

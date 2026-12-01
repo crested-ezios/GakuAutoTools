@@ -124,14 +124,14 @@ $ python python/repro_bundle.py --name btw_t69 --motion "Beyond the way" --time 
 
 ## 后台能力与插件组合
 
-| 已加载插件组合 | 输入与 UI 树探针 | 后台抓帧 (`/frame.raw`) | 3D 截图 / Motion / 导出工具 |
+| 已加载插件组合 | 输入与 UI 树探针 | 后台抓帧 (`/frame.raw`) | 动态插件工具 (`gakuautotools.registry/v1`) |
 |---|:-:|:-:|:-:|
 | 仅 `GakuAutoTools` | ✅ | ✅ 懒加载 D3D12 `Present` | 仅基础 `base.*` 工具 |
-| + `ScreenshotManager` | ✅ | ✅ 复用 `GakuAutoToolsFrameProviderV1` | ✅ `screenshot.capture_3d`、`screenshot.capabilities` |
-| + `GakuMotion` | ✅ | ✅ | ✅ `motion.*`、`diag.physics`、`diag.face`、`diag.burst` |
-| + `VideoExporter` | ✅ | ✅ | ✅ `video.status`、`video.start`、`video.stop` |
+| + `ScreenshotManager` | ✅ | ✅ 复用 `GakuAutoToolsFrameProviderV1` | ✅ 离屏截图与能力查询（如 `screenshot.*`） |
+| + `GakuMotion` | ✅ | ✅ | ✅ 动作、舞台、编排、镜头与诊断工具（如 `motion.*`、`diag.*`） |
+| + `VideoExporter` | ✅ | ✅ | ✅ 视频录制与导出工具（如 `video.*`） |
 
-已知边界：在 `GakuMotion` 多人阵型激活时（`formationActive == true`，如 3 人舞蹈训练室），`motion.load` 与 `offset` 会按设计返回 `Unsupported`；播放控制、`seek`、`speed`、`camera`、`diag.*` 与 `screenshot.capture_3d` 均可正常使用。
+按解耦设计原则，GakuAutoTools 本身不维护外部插件的动态工具手册与业务约束：各外部插件通过 `gakuautotools.registry/v1` 自行注册工具与 JSON Schema，并在各自仓库中维护详细说明（例如 `GakuMotion/docs/MCP_TOOLS.md`）；运行时可随时调用 `gaku_tools`（或 `GET /tools`）查看当前已加载工具的实时 Schema。
 
 ## 故障排除
 

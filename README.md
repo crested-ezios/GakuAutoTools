@@ -124,14 +124,14 @@ Full MCP schemas, HTTP endpoints, and flow DSL syntax are documented in [docs/to
 
 ## Plugin capabilities & boundaries
 
-| Loaded plugins | Input & UI probe | Background capture (`/frame.raw`) | 3D offscreen / Motion / Video tools |
+| Loaded plugins | Input & UI probe | Background capture (`/frame.raw`) | Dynamic plugin tools (`gakuautotools.registry/v1`) |
 |---|:-:|:-:|:-:|
 | `GakuAutoTools` only | ✅ | ✅ Lazy D3D12 `Present` | Base `base.*` tools only |
-| + `ScreenshotManager` | ✅ | ✅ `GakuAutoToolsFrameProviderV1` | ✅ `screenshot.capture_3d`, `screenshot.capabilities` |
-| + `GakuMotion` | ✅ | ✅ | ✅ `motion.*`, `diag.physics`, `diag.face`, `diag.burst` |
-| + `VideoExporter` | ✅ | ✅ | ✅ `video.status`, `video.start`, `video.stop` |
+| + `ScreenshotManager` | ✅ | ✅ `GakuAutoToolsFrameProviderV1` | ✅ Offscreen capture & capability tools (e.g. `screenshot.*`) |
+| + `GakuMotion` | ✅ | ✅ | ✅ Motion, stage, formation, camera & diagnostic tools (e.g. `motion.*`, `diag.*`) |
+| + `VideoExporter` | ✅ | ✅ | ✅ Video recording & export tools (e.g. `video.*`) |
 
-Known boundary: when `GakuMotion` multi-idol formation is active (`formationActive == true`, e.g., the 3-person Dance Practice Room), `motion.load` and `offset` intentionally return `Unsupported`; playback, `seek`, `speed`, `camera`, `diag.*`, and `screenshot.capture_3d` remain available.
+By design, GakuAutoTools stays decoupled from external plugins: each plugin registers its own tools and JSON schemas via `gakuautotools.registry/v1` and maintains its own MCP tool manual and runtime boundaries. Inspect live tools anytime with `gaku_tools` (or `GET /tools`), and consult each plugin's repository docs (such as `GakuMotion/docs/MCP_TOOLS.md`) for plugin-specific parameters and constraints.
 
 ## Troubleshooting
 
