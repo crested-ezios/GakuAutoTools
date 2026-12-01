@@ -67,6 +67,8 @@ $groups = @(
         Headers = @(
             'GakuMotionClock.h',
             'GakuMotionControl.h',
+            'GakuMotionControlV1.h',
+            'GakuMotionDiagnostics.h',
             'GakuMotionActor.h',
             'GakuMotionSceneNodes.h',
             'GakuPhysicsDiagnostics.h',
