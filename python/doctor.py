@@ -155,7 +155,7 @@ def run_doctor(
     if ini_file and ini_file.is_file():
         cp = configparser.ConfigParser()
         cp.optionxform = str
-        cp.read_string(ini_file.read_text(encoding="utf-8", errors="replace"))
+        cp.read_string(ini_file.read_text(encoding="utf-8-sig", errors="replace"), source=str(ini_file))
         if cp.has_section("plugins"):
             ini_plugins = dict(cp.items("plugins"))
         at_enabled = ini_plugins.get("GakuAutoTools.dll", "true").strip().lower() not in ("0", "false", "no")

@@ -446,8 +446,8 @@ def configure_gakuloader_profile(ini_path: str | Path, mode: str) -> dict[str, A
 
     cp = configparser.ConfigParser()
     cp.optionxform = str  # preserve exact DLL filename case
-    if path.exists():
-        cp.read(path, encoding="utf-8")
+    if path.is_file():
+        cp.read_string(path.read_text(encoding="utf-8-sig", errors="replace"), source=str(path))
     if not cp.has_section("plugins"):
         cp.add_section("plugins")
 

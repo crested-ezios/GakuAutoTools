@@ -634,6 +634,12 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
             self.assertIn("GakuLocalify.dll=true", txt2)
             self.assertIn("GakuMotion.dll=true", txt2)
 
+            bom_ini = Path(tmp) / "gakuloader_bom.ini"
+            bom_ini.write_text("[appearance]\ntheme=AppleLight\n[plugins]\nGakuVRify.dll=false\n", encoding="utf-8-sig")
+            res_bom = configure_gakuloader_profile(bom_ini, "hiro")
+            self.assertEqual(res_bom["plugins"]["GakuAutoTools.dll"], "true")
+            self.assertIn("[appearance]", bom_ini.read_text(encoding="utf-8-sig"))
+
     def test_compact_snapshot_tap_text_wait_diff_and_log(self) -> None:
         self.state.ui_503_once = True
         snap_resp = handle_rpc(
@@ -900,6 +906,15 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
             self.assertFalse(doc_offline["summary"]["online"])
             self.assertTrue(doc_offline["summary"]["ok"])
 
+            bom_ini_file = cfg_dir / "gakuloader_bom.ini"
+            bom_ini_file.write_text(
+                "[appearance]\ntheme=AppleLight\n[plugins]\nGakuAutoTools.dll = true\nGakuMotion.dll = true\n",
+                encoding="utf-8-sig",
+            )
+            doc_bom = run_doctor(self.client, game_root=game_dir, ini_path=bom_ini_file, log_path=log_file)
+            self.assertTrue(doc_bom["summary"]["ok"])
+            self.assertEqual(doc_bom["plugins"]["ini"]["GakuAutoTools.dll"], "true")
+
             # 3. collect_repro_bundle produces self-contained artifacts & replayCommand
             bundle = collect_repro_bundle(
                 self.client,
@@ -935,9 +950,13 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
 
             # 4. MCP static tools gaku_doctor, gaku_repro_bundle, and gaku_capture_diff extensions
             listed_tools = handle_rpc(self.client, {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})["result"]["tools"]
-            listed_names = {t["name"] for t in listed_tools}
-            self.assertIn("gaku_doctor", listed_names)
-            self.assertIn("gaku_repro_bundle", listed_names)
+            listed_by_name = {t["name"]: t for t in listed_tools}
+            self.assertIn("gaku_doctor", listed_by_name)
+            self.assertIn("gaku_repro_bundle", listed_by_name)
+            repro_props = listed_by_name["gaku_repro_bundle"]["inputSchema"]["properties"]
+            for opt_key in ("game_root", "ini_path", "log_path"):
+                self.assertIn(opt_key, repro_props)
+                self.assertEqual(repro_props[opt_key]["type"], "string")
 
             mcp_diff = handle_rpc(
                 self.client,
@@ -988,6 +1007,55 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
             )
             mcp_bundle_payload = json.loads(mcp_bundle["result"]["content"][0]["text"])
             self.assertTrue(Path(mcp_bundle_payload["evidencePath"]).is_file())
+            mcp_evidence = json.loads(Path(mcp_bundle_payload["evidencePath"]).read_text(encoding="utf-8"))
+            self.assertEqual(mcp_evidence["doctorPaths"]["iniPath"], str(ini_file))
+            self.assertEqual(mcp_evidence["doctorPaths"]["gameRoot"], str(game_dir))
+            self.assertEqual(mcp_evidence["doctorPaths"]["logPath"], str(log_file))
+
+            # Explicit JSON null arguments in gaku_repro_bundle must fall back to defaults cleanly
+            import doctor as doctor_mod
+            with mock.patch.object(doctor_mod, "discover_game_paths", return_value={}):
+                mcp_null_bundle = handle_rpc(
+                    self.client,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 14,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "gaku_repro_bundle",
+                            "arguments": {
+                                "output_dir": str(tmp_path / "mcp_null_bundles"),
+                                "name": None,
+                                "motion_key": None,
+                                "method": None,
+                                "note": None,
+                                "delay_ms": None,
+                                "threshold": None,
+                                "settle_ms": None,
+                                "pause": None,
+                                "capture_3d": None,
+                                "include_face": None,
+                                "include_burst": None,
+                                "game_root": None,
+                                "ini_path": None,
+                                "log_path": None,
+                            },
+                        },
+                    },
+                )
+            self.assertFalse(mcp_null_bundle["result"]["isError"])
+            null_payload = json.loads(mcp_null_bundle["result"]["content"][0]["text"])
+            self.assertTrue(null_payload["ok"])
+            null_evidence = json.loads(Path(null_payload["evidencePath"]).read_text(encoding="utf-8"))
+            self.assertEqual(null_evidence["name"], "motion_repro")
+            self.assertEqual(null_evidence["note"], "")
+            self.assertEqual(null_evidence["diff"]["delayMs"], 500)
+            self.assertEqual(null_evidence["diff"]["threshold"], 10)
+            self.assertEqual(null_evidence["diff"]["sources"], ["present", "present"])
+            self.assertFalse(any(act.get("step") == "motion.load" for act in null_evidence["actions"]))
+            self.assertNotEqual(null_evidence["doctorPaths"].get("gameRoot"), "None")
+            self.assertNotEqual(null_evidence["doctorPaths"].get("iniPath"), "None")
+            self.assertNotEqual(null_evidence["doctorPaths"].get("logPath"), "None")
 
             # 5. Pure-stdlib subprocess execution of doctor.main and repro_bundle.main with numpy/PIL/cv2 blocked
             stdlib_script = (
