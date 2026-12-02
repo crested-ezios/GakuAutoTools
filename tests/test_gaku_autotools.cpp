@@ -693,6 +693,82 @@ namespace
 
         std::printf("[PASS] MainThread timeout cancellation & safe late completion\n");
     }
+
+    void TestWindowGuardCrossThreadNoDeadlock()
+    {
+        std::mutex callbacksMutex;
+        std::atomic<bool> stop{false};
+        std::atomic<bool> ready{false};
+        std::atomic<bool> holdGate{false};
+        std::atomic<bool> waiterParked{false};
+        HWND unityHwnd = nullptr;
+
+        std::thread fakeUnity([&]() {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"GakuAutoToolsTestUnityDeadlock";
+            RegisterClassExW(&wc);
+
+            unityHwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                wc.lpszClassName,
+                L"TestUnityDeadlock",
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                10, 10, 200, 200,
+                nullptr, nullptr, wc.hInstance, nullptr);
+            ready.store(true, std::memory_order_release);
+
+            while (!stop.load(std::memory_order_acquire))
+            {
+                if (holdGate.load(std::memory_order_acquire))
+                {
+                    waiterParked.store(true, std::memory_order_release);
+                    std::lock_guard<std::mutex> lock(callbacksMutex);
+                }
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+                {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                Sleep(2);
+            }
+            if (unityHwnd) DestroyWindow(unityHwnd);
+        });
+
+        while (!ready.load(std::memory_order_acquire))
+            Sleep(1);
+        assert(unityHwnd != nullptr);
+
+        GakuAutoTools::WindowGuard wg;
+        wg.SetTestWindows(unityHwnd, nullptr, nullptr);
+        std::string err;
+        assert(wg.Initialize(nullptr, false, err));
+
+        // Simulate DesktopUI holding g_callbacks while Unity main thread blocks waiting for g_callbacks
+        {
+            std::lock_guard<std::mutex> lock(callbacksMutex);
+            holdGate.store(true, std::memory_order_release);
+            while (!waiterParked.load(std::memory_order_acquire))
+                Sleep(1);
+            Sleep(10); // Ensure fakeUnity is blocked on callbacksMutex
+
+            wg.SetKeepBottomAsync(true);
+            wg.RequestSendAllToBottomAsync(true);
+            wg.RequestTaskbarRefreshAsync();
+            wg.SendAllToBottom(true);
+
+            holdGate.store(false, std::memory_order_release);
+        }
+        assert(wg.RequestTaskbarRefreshNow());
+
+        wg.Shutdown();
+        stop.store(true, std::memory_order_release);
+        fakeUnity.join();
+        std::printf("[PASS] WindowGuard cross-thread async & SWP_ASYNCWINDOWPOS deadlock regression\n");
+    }
 }
 
 int main()
@@ -703,6 +779,7 @@ int main()
     TestToolRegistryDirect();
     TestPresentCapturePixelsAndResize();
     TestMainThreadTimeoutAndCancellation();
+    TestWindowGuardCrossThreadNoDeadlock();
 
     const uint16_t testPort = 17199;
     SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_PORT", L"17199");

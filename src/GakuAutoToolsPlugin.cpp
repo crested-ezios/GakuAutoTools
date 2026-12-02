@@ -1073,13 +1073,13 @@ namespace
         if (actions.toggleInputGuard)
             state->virtualInput.SetInputGuard(!model.inputGuard);
         if (actions.toggleKeepBottom)
-            state->windowGuard.SetKeepBottom(!model.keepBottom);
+            state->windowGuard.SetKeepBottomAsync(!model.keepBottom);
         if (actions.toggleMute)
             state->audioMute.SetMuted(!model.audioMuted);
         if (actions.sendToBottom)
-            state->windowGuard.SendAllToBottom(true);
+            state->windowGuard.RequestSendAllToBottomAsync(true);
         if (actions.refreshTaskbar)
-            state->windowGuard.RequestTaskbarRefreshNow();
+            state->windowGuard.RequestTaskbarRefreshAsync();
         if (actions.clearTelemetry)
             state->telemetry.ClearRecent();
     }

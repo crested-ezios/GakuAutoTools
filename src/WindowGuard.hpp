@@ -174,6 +174,15 @@ namespace GakuAutoTools
             }
         }
 
+        void SetKeepBottomAsync(bool enabled) noexcept
+        {
+            const bool prev = keepBottom_.exchange(enabled, std::memory_order_acq_rel);
+            if (enabled && !prev)
+            {
+                RequestSendAllToBottomAsync(true);
+            }
+        }
+
         bool IsKeepBottomEnabled() const noexcept
         {
             return keepBottom_.load(std::memory_order_acquire);
@@ -193,7 +202,8 @@ namespace GakuAutoTools
                 }
                 if (keepBottom_.load(std::memory_order_acquire) && visible && !prevVis)
                 {
-                    PushSingleWindowToBottom(unity, true);
+                    PushSingleWindowToBottom(unity, false);
+                    RequestSendAllToBottomAsync(true);
                 }
             }
         }
@@ -253,6 +263,28 @@ namespace GakuAutoTools
                 PostMessageW(listener, kMsgRefreshTaskbar, 0, 0);
             }
             return styleOk;
+        }
+
+        void RequestTaskbarRefreshAsync() noexcept
+        {
+            forceShellRefresh_.store(true, std::memory_order_release);
+            const HWND listener = listenerHwnd_.load(std::memory_order_acquire);
+            if (listener && IsWindow(listener))
+            {
+                PostMessageW(listener, kMsgRefreshTaskbar, 0, 0);
+            }
+        }
+
+        void RequestSendAllToBottomAsync(bool yieldForegroundIfOwned = true) noexcept
+        {
+            if (yieldForegroundIfOwned)
+                pendingSendYieldForeground_.store(true, std::memory_order_release);
+            pendingSendAllToBottom_.store(true, std::memory_order_release);
+            const HWND listener = listenerHwnd_.load(std::memory_order_acquire);
+            if (listener && IsWindow(listener))
+            {
+                PostMessageW(listener, kMsgSendAllToBottom, 0, 0);
+            }
         }
 
         WindowGuardSnapshot Snapshot() const noexcept
@@ -395,6 +427,12 @@ namespace GakuAutoTools
             return fgKind == ManagedKind::Unity || fgKind == ManagedKind::Panel;
         }
 
+        static bool IsOwnedByCurrentThread(HWND hwnd) noexcept
+        {
+            if (!hwnd || !IsWindow(hwnd)) return false;
+            return GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId();
+        }
+
         bool PushSingleWindowToBottom(HWND hwnd, bool yieldIfForeground) noexcept
         {
             if (!hwnd || !IsWindow(hwnd)) return false;
@@ -404,9 +442,14 @@ namespace GakuAutoTools
             {
                 // Keep non-minimized if Unity window needs capture, but never steal focus.
                 if (ClassifyWindow(hwnd) == ManagedKind::Unity)
-                    RawShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                {
+                    if (IsOwnedByCurrentThread(hwnd))
+                        RawShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    else
+                        RawShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                }
             }
-            const BOOL ok = RawSetWindowPos(
+            const BOOL ok = SafeSetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
                 0, 0, 0, 0,
@@ -454,11 +497,23 @@ namespace GakuAutoTools
             return s_origShowWindow_ ? s_origShowWindow_(hwnd, cmd) : ::ShowWindow(hwnd, cmd);
         }
 
+        static BOOL RawShowWindowAsync(HWND hwnd, int cmd) noexcept
+        {
+            return s_origShowWindowAsync_ ? s_origShowWindowAsync_(hwnd, cmd) : ::ShowWindowAsync(hwnd, cmd);
+        }
+
         static BOOL RawSetWindowPos(HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags) noexcept
         {
             return s_origSetWindowPos_
                 ? s_origSetWindowPos_(hwnd, after, x, y, cx, cy, flags)
                 : ::SetWindowPos(hwnd, after, x, y, cx, cy, flags);
+        }
+
+        static BOOL SafeSetWindowPos(HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags) noexcept
+        {
+            if (!IsOwnedByCurrentThread(hwnd))
+                flags |= SWP_ASYNCWINDOWPOS;
+            return RawSetWindowPos(hwnd, after, x, y, cx, cy, flags);
         }
 
         static BOOL RawSetForegroundWindow(HWND hwnd) noexcept
@@ -483,7 +538,7 @@ namespace GakuAutoTools
                     }
                     GuardScope guard;
                     const BOOL res = RawShowWindow(hwnd, nCmdShow);
-                    RawSetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SafeSetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     self->bottomPushCount_.fetch_add(1, std::memory_order_relaxed);
                     return res;
                 }
@@ -507,14 +562,12 @@ namespace GakuAutoTools
                         self->blockedFocusSteals_.fetch_add(1, std::memory_order_relaxed);
                     }
                     GuardScope guard;
-                    const BOOL res = s_origShowWindowAsync_
-                        ? s_origShowWindowAsync_(hwnd, nCmdShow)
-                        : ::ShowWindowAsync(hwnd, nCmdShow);
-                    RawSetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    const BOOL res = RawShowWindowAsync(hwnd, nCmdShow);
+                    SafeSetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     return res;
                 }
             }
-            return s_origShowWindowAsync_ ? s_origShowWindowAsync_(hwnd, nCmdShow) : ::ShowWindowAsync(hwnd, nCmdShow);
+            return RawShowWindowAsync(hwnd, nCmdShow);
         }
 
         static BOOL WINAPI DetourSetWindowPos(HWND hwnd, HWND hWndInsertAfter, int X, int Y, int cx, int cy, UINT uFlags)
@@ -546,7 +599,7 @@ namespace GakuAutoTools
                 {
                     self->blockedFocusSteals_.fetch_add(1, std::memory_order_relaxed);
                     GuardScope guard;
-                    RawSetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SafeSetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     return TRUE;
                 }
             }
@@ -563,7 +616,7 @@ namespace GakuAutoTools
                 {
                     self->blockedFocusSteals_.fetch_add(1, std::memory_order_relaxed);
                     GuardScope guard;
-                    RawSetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SafeSetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     return TRUE;
                 }
             }
@@ -647,7 +700,7 @@ namespace GakuAutoTools
                 {
                     SetWindowLongPtrW(unity, GWL_EXSTYLE, desiredEx);
                     GuardScope guard;
-                    RawSetWindowPos(unity, nullptr, 0, 0, 0, 0,
+                    SafeSetWindowPos(unity, nullptr, 0, 0, 0, 0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
                 }
             }
@@ -710,6 +763,16 @@ namespace GakuAutoTools
         }
 
         static constexpr UINT kMsgRefreshTaskbar = WM_APP + 1;
+        static constexpr UINT kMsgSendAllToBottom = WM_APP + 2;
+
+        void FlushPendingAsyncSendToBottom() noexcept
+        {
+            if (pendingSendAllToBottom_.exchange(false, std::memory_order_acq_rel))
+            {
+                const bool yieldFg = pendingSendYieldForeground_.exchange(false, std::memory_order_acq_rel);
+                SendAllToBottom(yieldFg);
+            }
+        }
 
         static LRESULT CALLBACK ListenerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
@@ -725,6 +788,11 @@ namespace GakuAutoTools
             {
                 self->forceShellRefresh_.store(true, std::memory_order_release);
                 self->EnsureUnityTaskbarState(true);
+                return 0;
+            }
+            if (self && msg == kMsgSendAllToBottom)
+            {
+                self->FlushPendingAsyncSendToBottom();
                 return 0;
             }
             if (self && self->taskbarCreatedMsg_ != 0 && msg == self->taskbarCreatedMsg_)
@@ -773,6 +841,7 @@ namespace GakuAutoTools
             listenerHwnd_.store(listener, std::memory_order_release);
 
             EnsureUnityTaskbarState(true);
+            FlushPendingAsyncSendToBottom();
 
             ULONGLONG lastCheckMs = GetTickCount64();
             while (!shuttingDown_.load(std::memory_order_acquire))
@@ -790,6 +859,8 @@ namespace GakuAutoTools
                 }
                 if (shuttingDown_.load(std::memory_order_acquire))
                     break;
+
+                FlushPendingAsyncSendToBottom();
 
                 const ULONGLONG now = GetTickCount64();
                 if (now - lastCheckMs >= 450ULL)
@@ -861,6 +932,8 @@ namespace GakuAutoTools
         std::atomic<bool> shuttingDown_{false};
         std::atomic<bool> keepBottom_{false};
         std::atomic<bool> forceShellRefresh_{true};
+        std::atomic<bool> pendingSendAllToBottom_{false};
+        std::atomic<bool> pendingSendYieldForeground_{false};
         std::atomic<HWND> listenerHwnd_{nullptr};
 
         std::atomic<HWND> testUnityHwnd_{nullptr};
