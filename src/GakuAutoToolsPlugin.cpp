@@ -13,6 +13,7 @@
 
 #include "../include/GakuPlugin.h"
 #include "../include/GakuPluginMetadata.h"
+#include "../include/GakuLanguage.h"
 #include "../include/GakuPaths.hpp"
 #include "../include/GakuLifecycle.h"
 #include "../include/GakuAutoToolsRegistry.h"
@@ -56,11 +57,13 @@ namespace
         GakuLifecycleServiceV1 lifecycle{};
         GakuDesktopUiService desktopUi{};
         GakuAppearanceService appearance{};
+        GakuLanguageServiceV1 language{};
         bool hasHooks{false};
         bool hasPaths{false};
         bool hasLifecycle{false};
         bool hasDesktopUi{false};
         bool hasAppearance{false};
+        bool hasLanguage{false};
 
         AutoToolsConfig config{};
         VirtualInput virtualInput;
@@ -918,6 +921,15 @@ namespace
             state->hasAppearance = true;
         }
 
+        if (host->queryService(host->hostContext, GAKU_SERVICE_LANGUAGE,
+                GAKU_LANGUAGE_VERSION, sizeof(state->language), &state->language) == GAKU_OK &&
+            state->language.abiVersion == GAKU_LANGUAGE_VERSION &&
+            state->language.structSize >= sizeof(state->language) &&
+            state->language.getLanguage != nullptr)
+        {
+            state->hasLanguage = true;
+        }
+
         std::filesystem::path configRoot;
         if (state->hasPaths)
         {
@@ -1043,8 +1055,21 @@ namespace
         const WindowGuardSnapshot wsnap = state->windowGuard.Snapshot();
         const AudioMuteSnapshot asnap = state->audioMute.Snapshot();
 
+        uint32_t activeLanguage = GAKU_LANGUAGE_ENGLISH;
+        if (state->hasLanguage && state->language.getLanguage)
+        {
+            GakuUiLanguageV1 lang{};
+            if (state->language.getLanguage(sizeof(lang), &lang) == GAKU_OK &&
+                lang.abiVersion == GAKU_LANGUAGE_VERSION &&
+                lang.structSize >= sizeof(lang))
+            {
+                activeLanguage = lang.language;
+            }
+        }
+
         DesktopUiPanelModel model{};
         model.version = kPluginVersion;
+        model.language = activeLanguage;
         model.port = state->httpServer.BoundPort();
         model.httpOnline = (model.port != 0);
         model.tokenAuthEnabled = !state->config.token.empty();
@@ -1076,12 +1101,6 @@ namespace
             state->windowGuard.SetKeepBottomAsync(!model.keepBottom);
         if (actions.toggleMute)
             state->audioMute.SetMuted(!model.audioMuted);
-        if (actions.sendToBottom)
-            state->windowGuard.RequestSendAllToBottomAsync(true);
-        if (actions.refreshTaskbar)
-            state->windowGuard.RequestTaskbarRefreshAsync();
-        if (actions.clearTelemetry)
-            state->telemetry.ClearRecent();
     }
 
     void Shutdown(void* pluginState)
@@ -1132,7 +1151,6 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_QueryMetadata(
     if (!output) return GAKU_E_INVALID_ARGUMENT;
     if (outputSize < sizeof(GakuPluginMetadataV1)) return GAKU_E_SIZE;
 
-    static const char* const kMaintainers[] = {"crested-ezios"};
     static const GakuPluginLocalizedTextV1 kLocalizedSummaries[] = {
         {"en", "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader."},
         {"zh-Hans", "适用于 GakuLoader 的只读 UI 探测、虚拟输入与 HTTP/MCP 自动化桥接插件。"},
@@ -1143,10 +1161,10 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_QueryMetadata(
     const GakuPluginMetadataV1 metadata{
         GAKU_METADATA_ABI_VERSION,
         sizeof(GakuPluginMetadataV1),
-        "GakuAutoTools Contributors",
-        static_cast<uint32_t>(std::size(kMaintainers)),
+        "crested-ezios",
         0u,
-        kMaintainers,
+        0u,
+        nullptr,
         "",
         "stable",
         "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader.",

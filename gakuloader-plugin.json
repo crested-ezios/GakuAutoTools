@@ -12,9 +12,9 @@
     "ja": "GakuLoader 向けの読み取り専用 UI プローブ、仮想入力、HTTP/MCP 自動化ブリッジプラグイン。"
   },
   "authors": [
-    "GakuAutoTools Contributors",
     "crested-ezios"
   ],
+  "maintainers": [],
   "license": "MIT",
   "categories": [
     "automation",

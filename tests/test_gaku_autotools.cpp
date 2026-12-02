@@ -12,6 +12,7 @@
 
 #include "../include/GakuPlugin.h"
 #include "../include/GakuPluginMetadata.h"
+#include "../include/GakuLanguage.h"
 #include "../include/GakuPaths.h"
 #include "../include/GakuAutoToolsRegistry.h"
 #include "../src/Config.hpp"
@@ -88,6 +89,9 @@ namespace
         std::atomic<uint32_t> providerReqW{0};
         std::atomic<uint32_t> providerReqH{0};
         std::string lastMotionLoaded;
+        std::atomic<int> desktopUiBindCalls{0};
+        std::atomic<int> languageCalls{0};
+        std::atomic<uint32_t> mockLanguage{GAKU_LANGUAGE_JAPANESE};
     };
 
     MockHostState g_mock;
@@ -97,6 +101,24 @@ namespace
         if (!msg) return;
         std::lock_guard<std::mutex> lock(g_mock.logMutex);
         g_mock.logs.emplace_back(msg);
+    }
+
+    GakuStatus MockDesktopUiBind(const GakuImGuiAbi*, uint32_t, GakuDesktopUiBinding*)
+    {
+        g_mock.desktopUiBindCalls.fetch_add(1, std::memory_order_relaxed);
+        return GAKU_E_UNAVAILABLE;
+    }
+
+    GakuStatus MockGetLanguage(uint32_t outSize, GakuUiLanguageV1* output)
+    {
+        if (!output) return GAKU_E_INVALID_ARGUMENT;
+        if (outSize < sizeof(GakuUiLanguageV1)) return GAKU_E_SIZE;
+        g_mock.languageCalls.fetch_add(1, std::memory_order_relaxed);
+        output->abiVersion = GAKU_LANGUAGE_VERSION;
+        output->structSize = sizeof(GakuUiLanguageV1);
+        output->language = g_mock.mockLanguage.load(std::memory_order_acquire);
+        output->reserved = 0u;
+        return GAKU_OK;
     }
 
     void* MockGetGameAssembly() { return nullptr; }
@@ -272,6 +294,22 @@ namespace
             t->acquire = MockHookAcquire;
             t->release = MockHookRelease;
             t->acquireBatch = MockHookAcquireBatch;
+            return GAKU_OK;
+        }
+        if (std::strcmp(name, GAKU_SERVICE_DESKTOP_UI) == 0 && version == GAKU_SERVICE_VERSION && outSize >= sizeof(GakuDesktopUiService))
+        {
+            auto* t = static_cast<GakuDesktopUiService*>(output);
+            t->abiVersion = GAKU_SERVICE_VERSION;
+            t->structSize = sizeof(*t);
+            t->bind = MockDesktopUiBind;
+            return GAKU_OK;
+        }
+        if (std::strcmp(name, GAKU_SERVICE_LANGUAGE) == 0 && version == GAKU_LANGUAGE_VERSION && outSize >= sizeof(GakuLanguageServiceV1))
+        {
+            auto* t = static_cast<GakuLanguageServiceV1*>(output);
+            t->abiVersion = GAKU_LANGUAGE_VERSION;
+            t->structSize = sizeof(*t);
+            t->getLanguage = MockGetLanguage;
             return GAKU_OK;
         }
         if (std::strcmp(name, GAKU_SERVICE_AUTOTOOLS_REGISTRY) == 0 &&
@@ -815,8 +853,8 @@ int main()
     assert(queryMetaFn(GAKU_METADATA_ABI_VERSION, sizeof(meta), &meta) == GAKU_OK);
     assert(meta.abiVersion == GAKU_METADATA_ABI_VERSION);
     assert(meta.structSize == sizeof(GakuPluginMetadataV1));
-    assert(meta.originalAuthor && std::strcmp(meta.originalAuthor, "GakuAutoTools Contributors") == 0);
-    assert(meta.maintainerCount == 1 && meta.maintainers && std::strcmp(meta.maintainers[0], "crested-ezios") == 0);
+    assert(meta.originalAuthor && std::strcmp(meta.originalAuthor, "crested-ezios") == 0);
+    assert(meta.maintainerCount == 0 && meta.maintainers == nullptr);
     assert(meta.repositoryUrl && std::strcmp(meta.repositoryUrl, "https://github.com/crested-ezios/GakuAutoTools") == 0);
     assert(meta.releaseUrl && std::strcmp(meta.releaseUrl, "https://github.com/crested-ezios/GakuAutoTools/releases") == 0);
     assert(meta.issuesUrl && std::strcmp(meta.issuesUrl, "https://github.com/crested-ezios/GakuAutoTools/issues") == 0);
@@ -1109,7 +1147,10 @@ int main()
     assert(statusAfter.body.find("\"agent\":") != std::string::npos);
     assert(statusAfter.body.find("\"totalRequests\":") != std::string::npos);
     assert(desc.onDesktopUi != nullptr);
-    std::printf("[PASS] Frame provider delegation, Agent telemetry, DesktopUi callback & lazy PresentCapture fallback\n");
+    desc.onDesktopUi(pluginState);
+    assert(g_mock.languageCalls.load(std::memory_order_relaxed) == 1);
+    assert(g_mock.desktopUiBindCalls.load(std::memory_order_relaxed) == 1);
+    std::printf("[PASS] Frame provider delegation, Agent telemetry, DesktopUi callback (GAKU_SERVICE_LANGUAGE) & lazy PresentCapture fallback\n");
 
     // 7b. WindowGuard (no-focus HWND_BOTTOM + taskbar ex-style) & AudioMuteGuard HTTP routes
     {

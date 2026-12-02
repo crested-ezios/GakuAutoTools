@@ -56,6 +56,7 @@ $groups = @(
         Headers = @(
             'GakuPlugin.h',
             'GakuPluginMetadata.h',
+            'GakuLanguage.h',
             'GakuPaths.h',
             'GakuPaths.hpp',
             'GakuLifecycle.h'

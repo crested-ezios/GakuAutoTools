@@ -10,10 +10,12 @@
 #include <windows.h>
 
 #include "../include/GakuPlugin.h"
+#include "../include/GakuLanguage.h"
 #include "../deps/imgui/imgui.h"
 #include "AgentTelemetry.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -25,6 +27,7 @@ namespace GakuAutoTools
     struct DesktopUiPanelModel
     {
         const char* version{kPluginVersion};
+        uint32_t language{GAKU_LANGUAGE_ENGLISH};
         bool httpOnline{false};
         uint16_t port{17170};
         bool tokenAuthEnabled{false};
@@ -51,10 +54,281 @@ namespace GakuAutoTools
         bool toggleInputGuard{false};
         bool toggleKeepBottom{false};
         bool toggleMute{false};
-        bool sendToBottom{false};
-        bool refreshTaskbar{false};
-        bool clearTelemetry{false};
     };
+
+    struct DesktopUiStrings
+    {
+        const char* subtitle;
+        const char* httpServerLabel;
+        const char* online;
+        const char* offline;
+        const char* authLabel;
+        const char* authToken;
+        const char* authOpenLoopback;
+        const char* agentStateLabel;
+        const char* activePrefix;
+        const char* idlePrefix;
+        const char* waitingForAgent;
+        const char* requestRunningSuffix;
+        const char* secAgoSuffix;
+        const char* minAgoSuffix;
+        const char* totalLabel;
+        const char* errorsLabel;
+        const char* lastRequestLabel;
+        const char* noneLabel;
+        const char* windowLabel;
+        const char* windowFound;
+        const char* windowPending;
+        const char* uiProbeLabel;
+        const char* ready;
+        const char* waiting;
+        const char* hooksLabel;
+        const char* active;
+        const char* disabled;
+        const char* toolsLabel;
+        const char* frameSourceLabel;
+        const char* frameDelegated;
+        const char* frameLazyPresent;
+        const char* hookInstalled;
+        const char* standby;
+        const char* windowGuardLabel;
+        const char* keepBottomState;
+        const char* normalState;
+        const char* partialState;
+        const char* taskbarFixesLabel;
+        const char* blockedStealsLabel;
+        const char* audioLabel;
+        const char* mutedState;
+        const char* audibleState;
+        const char* chkInputGuard;
+        const char* chkKeepBottom;
+        const char* chkMuteAudio;
+        const char* recentTitle;
+        const char* colTime;
+        const char* colEndpoint;
+        const char* colStatus;
+        const char* colLatency;
+    };
+
+    inline const DesktopUiStrings& GetDesktopUiStrings(uint32_t language)
+    {
+        static constexpr std::array<DesktopUiStrings, 4> kTable{{
+            // 0 = English (GAKU_LANGUAGE_ENGLISH)
+            {
+                "In-process virtual input, UI probe & HTTP/MCP bridge",
+                "HTTP Server:",
+                "ONLINE",
+                "OFFLINE",
+                "Auth",
+                "X-Gaku-Token",
+                "Open loopback",
+                "Agent State:",
+                "ACTIVE",
+                "IDLE",
+                "Waiting for agent",
+                "request running",
+                "s ago",
+                "m ago",
+                "Total",
+                "Errors",
+                "Last Request:",
+                "(none)",
+                "Window",
+                "Found",
+                "Pending",
+                "UI Probe",
+                "Ready",
+                "Waiting",
+                "Hooks",
+                "Active",
+                "Disabled",
+                "Tools",
+                "Frame Source",
+                "Delegated",
+                "Lazy D3D12 Present",
+                "Hook Installed",
+                "Standby",
+                "Window Guard",
+                "Keep Bottom",
+                "Normal",
+                "Partial",
+                "Taskbar fixes",
+                "Blocked steals",
+                "Audio",
+                "Muted",
+                "Audible",
+                "Input Guard (suppress physical mouse LMB on Unity thread)###InputGuard",
+                "Keep Bottom (No-Focus Z-Order for Game/Console/Panel)###KeepBottom",
+                "Mute Audio (WASAPI)###MuteAudio",
+                "Recent Agent Requests",
+                "Time",
+                "Endpoint / Tool",
+                "Status",
+                "Latency",
+            },
+            // 1 = Simplified Chinese (GAKU_LANGUAGE_SIMPLIFIED_CHINESE)
+            {
+                "进程内虚拟输入、UI 探测与 HTTP/MCP 自动化桥接",
+                "HTTP 服务:",
+                "在线",
+                "离线",
+                "认证",
+                "X-Gaku-Token",
+                "本地回环免密",
+                "Agent 状态:",
+                "活动中",
+                "空闲",
+                "等待 Agent 连接",
+                "个请求执行中",
+                "秒前",
+                "分钟前",
+                "总计",
+                "错误",
+                "最近请求:",
+                "(无)",
+                "窗口",
+                "已找到",
+                "等待中",
+                "UI 探测",
+                "就绪",
+                "等待中",
+                "Hooks",
+                "已启用",
+                "已禁用",
+                "工具",
+                "帧源",
+                "已委托",
+                "按需 D3D12 Present",
+                "已安装 Hook",
+                "待命",
+                "窗口守护",
+                "置底保持",
+                "正常",
+                "部分启用",
+                "任务栏修复",
+                "拦截抢焦",
+                "音频",
+                "已静音",
+                "正常发声",
+                "输入保护（在 Unity 线程屏蔽物理鼠标左键）###InputGuard",
+                "保持置底（游戏/控制台/面板无焦点 Z 序）###KeepBottom",
+                "静音音频（WASAPI）###MuteAudio",
+                "最近 Agent 请求",
+                "时间",
+                "端点 / 工具",
+                "状态",
+                "耗时",
+            },
+            // 2 = Traditional Chinese (GAKU_LANGUAGE_TRADITIONAL_CHINESE)
+            {
+                "行程內虛擬輸入、UI 探測與 HTTP/MCP 自動化橋接",
+                "HTTP 服務:",
+                "線上",
+                "離線",
+                "驗證",
+                "X-Gaku-Token",
+                "本機迴路免密",
+                "Agent 狀態:",
+                "活動中",
+                "閒置",
+                "等待 Agent 連線",
+                "個請求執行中",
+                "秒前",
+                "分鐘前",
+                "總計",
+                "錯誤",
+                "最近請求:",
+                "(無)",
+                "視窗",
+                "已找到",
+                "等待中",
+                "UI 探測",
+                "就緒",
+                "等待中",
+                "Hooks",
+                "已啟用",
+                "已停用",
+                "工具",
+                "幀源",
+                "已委託",
+                "按需 D3D12 Present",
+                "已安裝 Hook",
+                "待命",
+                "視窗守護",
+                "置底保持",
+                "正常",
+                "部分啟用",
+                "工作列修復",
+                "攔截搶焦",
+                "音訊",
+                "已靜音",
+                "正常發聲",
+                "輸入保護（在 Unity 執行緒屏蔽實體滑鼠左鍵）###InputGuard",
+                "保持置底（遊戲/主控台/面板無焦點 Z 序）###KeepBottom",
+                "靜音音訊（WASAPI）###MuteAudio",
+                "最近 Agent 請求",
+                "時間",
+                "端點 / 工具",
+                "狀態",
+                "耗時",
+            },
+            // 3 = Japanese (GAKU_LANGUAGE_JAPANESE)
+            {
+                "プロセス内仮想入力・UI プローブ・HTTP/MCP ブリッジ",
+                "HTTP サーバー:",
+                "オンライン",
+                "オフライン",
+                "認証",
+                "X-Gaku-Token",
+                "ローカルループバック開放",
+                "Agent 状態:",
+                "稼働中",
+                "待機中",
+                "Agent 接続待機",
+                "件のリクエスト実行中",
+                "秒前",
+                "分前",
+                "合計",
+                "エラー",
+                "最新リクエスト:",
+                "(なし)",
+                "ウィンドウ",
+                "検出済み",
+                "待機中",
+                "UI プローブ",
+                "準備完了",
+                "待機中",
+                "フック",
+                "有効",
+                "無効",
+                "ツール",
+                "フレームソース",
+                "委譲済み",
+                "遅延 D3D12 Present",
+                "フック導入済み",
+                "待機",
+                "ウィンドウガード",
+                "最背面維持",
+                "通常",
+                "一部有効",
+                "タスクバー修復",
+                "フォーカス奪取阻止",
+                "音声",
+                "ミュート",
+                "音声あり",
+                "入力ガード（Unity スレッドで物理マウス左クリックを抑止）###InputGuard",
+                "最背面維持（ゲーム/コンソール/パネルの非フォーカス Z 順）###KeepBottom",
+                "音声ミュート（WASAPI）###MuteAudio",
+                "最近の Agent リクエスト",
+                "時刻",
+                "エンドポイント / ツール",
+                "ステータス",
+                "レイテンシ",
+            },
+        }};
+        const uint32_t idx = (language < kTable.size()) ? language : GAKU_LANGUAGE_ENGLISH;
+        return kTable[idx];
+    }
 
     /**
      * Render the GakuAutoTools SVG icon geometry directly on an ImDrawList (viewBox 0 0 128 128).
@@ -124,20 +398,26 @@ namespace GakuAutoTools
         return e.method + " " + e.path;
     }
 
-    inline std::string FormatActivitySummary(const AgentTelemetrySnapshot& t, uint64_t nowTickMs)
+    inline std::string FormatActivitySummary(const AgentTelemetrySnapshot& t, uint64_t nowTickMs,
+                                             const DesktopUiStrings& s)
     {
         if (t.inFlight > 0)
-            return "ACTIVE (" + std::to_string(t.inFlight) + " request running)";
+            return std::string(s.activePrefix) + " (" + std::to_string(t.inFlight) + " " + s.requestRunningSuffix + ")";
         if (!t.hasLastRequest)
-            return "IDLE (Waiting for agent)";
+            return std::string(s.idlePrefix) + " (" + s.waitingForAgent + ")";
         const uint64_t ageMs = (nowTickMs >= t.lastRequestTickMs) ? (nowTickMs - t.lastRequestTickMs) : 0;
         const uint64_t ageSec = ageMs / 1000ULL;
         if (ageSec < 10ULL)
-            return "ACTIVE (" + std::to_string(ageSec) + "s ago)";
+            return std::string(s.activePrefix) + " (" + std::to_string(ageSec) + s.secAgoSuffix + ")";
         if (ageSec < 60ULL)
-            return "IDLE (" + std::to_string(ageSec) + "s ago)";
+            return std::string(s.idlePrefix) + " (" + std::to_string(ageSec) + s.secAgoSuffix + ")";
         const uint64_t ageMin = ageSec / 60ULL;
-        return "IDLE (" + std::to_string(ageMin) + "m ago)";
+        return std::string(s.idlePrefix) + " (" + std::to_string(ageMin) + s.minAgoSuffix + ")";
+    }
+
+    inline std::string FormatActivitySummary(const AgentTelemetrySnapshot& t, uint64_t nowTickMs)
+    {
+        return FormatActivitySummary(t, nowTickMs, GetDesktopUiStrings(GAKU_LANGUAGE_ENGLISH));
     }
 
     /**
@@ -204,6 +484,8 @@ namespace GakuAutoTools
             : ImVec4(0.97f, 0.44f, 0.44f, 1.0f);
         const ImVec4 mutedText = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
 
+        const DesktopUiStrings& s = GetDesktopUiStrings(model.language);
+
         // Header with SVG-matched vector icon + version badge
         const float iconSize = (std::max)(36.0f, ImGui::GetTextLineHeight() * 2.5f);
         ImGui::Dummy(ImVec2(iconSize, iconSize));
@@ -216,7 +498,7 @@ namespace GakuAutoTools
         ImGui::TextColored(brandAccent, "v%s", model.version ? model.version : kPluginVersion);
         ImGui::SameLine();
         ImGui::TextColored(mutedText, "· GakuLoader ABI v%u", GAKU_ABI_VERSION);
-        ImGui::TextColored(mutedText, "In-process virtual input, UI probe & HTTP/MCP bridge");
+        ImGui::TextColored(mutedText, "%s", s.subtitle);
         ImGui::EndGroup();
 
         ImGui::Spacing();
@@ -228,31 +510,33 @@ namespace GakuAutoTools
         const bool agentHot = model.telemetry.inFlight > 0 ||
             (model.telemetry.hasLastRequest && nowMs >= model.telemetry.lastRequestTickMs &&
              (nowMs - model.telemetry.lastRequestTickMs) < 10000ULL);
-        const std::string actText = FormatActivitySummary(model.telemetry, nowMs);
+        const std::string actText = FormatActivitySummary(model.telemetry, nowMs, s);
 
-        ImGui::TextUnformatted("HTTP Server:");
+        ImGui::TextUnformatted(s.httpServerLabel);
         ImGui::SameLine();
         if (model.httpOnline)
-            ImGui::TextColored(okGreen, "ONLINE  127.0.0.1:%u", static_cast<unsigned>(model.port));
+            ImGui::TextColored(okGreen, "%s  127.0.0.1:%u", s.online, static_cast<unsigned>(model.port));
         else
-            ImGui::TextColored(errRed, "OFFLINE");
+            ImGui::TextColored(errRed, "%s", s.offline);
         ImGui::SameLine();
-        ImGui::TextColored(mutedText, "(Auth: %s)", model.tokenAuthEnabled ? "X-Gaku-Token" : "Open loopback");
+        ImGui::TextColored(mutedText, "(%s: %s)", s.authLabel, model.tokenAuthEnabled ? s.authToken : s.authOpenLoopback);
 
-        ImGui::TextUnformatted("Agent State:");
+        ImGui::TextUnformatted(s.agentStateLabel);
         ImGui::SameLine();
         ImGui::TextColored(agentHot ? okGreen : (model.telemetry.hasLastRequest ? warnAmber : mutedText),
                            "%s", actText.c_str());
         ImGui::SameLine();
-        ImGui::TextColored(mutedText, "· Total: %llu  Errors: %llu",
+        ImGui::TextColored(mutedText, "· %s: %llu  %s: %llu",
+                           s.totalLabel,
                            static_cast<unsigned long long>(model.telemetry.totalRequests),
+                           s.errorsLabel,
                            static_cast<unsigned long long>(model.telemetry.failedRequests));
 
         if (model.telemetry.hasLastRequest)
         {
             const auto& last = model.telemetry.lastRequest;
             const std::string label = FormatRequestLabel(last);
-            ImGui::TextUnformatted("Last Request:");
+            ImGui::TextUnformatted(s.lastRequestLabel);
             ImGui::SameLine();
             ImGui::TextColored(last.httpStatus >= 400 ? errRed : ImGui::GetStyleColorVec4(ImGuiCol_Text),
                                "[%s] %s -> %d (%ums)",
@@ -263,7 +547,7 @@ namespace GakuAutoTools
         }
         else
         {
-            ImGui::TextColored(mutedText, "Last Request: (none)");
+            ImGui::TextColored(mutedText, "%s %s", s.lastRequestLabel, s.noneLabel);
         }
 
         ImGui::Spacing();
@@ -271,66 +555,65 @@ namespace GakuAutoTools
         ImGui::Spacing();
 
         // Subsystems & quick controls
-        ImGui::Text("Window: %s (%dx%d)  |  UI Probe: %s  |  Hooks: %s  |  Tools: %u",
-                    model.windowFound ? "Found" : "Pending",
+        ImGui::Text("%s: %s (%dx%d)  |  %s: %s  |  %s: %s  |  %s: %u",
+                    s.windowLabel,
+                    model.windowFound ? s.windowFound : s.windowPending,
                     model.clientWidth,
                     model.clientHeight,
-                    model.runtimeReady ? "Ready" : "Waiting",
-                    model.virtualInputHooks ? "Active" : "Disabled",
+                    s.uiProbeLabel,
+                    model.runtimeReady ? s.ready : s.waiting,
+                    s.hooksLabel,
+                    model.virtualInputHooks ? s.active : s.disabled,
+                    s.toolsLabel,
                     static_cast<unsigned>(model.registeredTools));
 
         if (model.frameProviderRegistered)
-            ImGui::Text("Frame Source: Delegated (%s)", model.frameProviderOwner.c_str());
+            ImGui::Text("%s: %s (%s)", s.frameSourceLabel, s.frameDelegated, model.frameProviderOwner.c_str());
         else
-            ImGui::Text("Frame Source: Lazy D3D12 Present (%s)",
-                        model.presentHookInstalled ? "Hook Installed" : "Standby");
+            ImGui::Text("%s: %s (%s)",
+                        s.frameSourceLabel,
+                        s.frameLazyPresent,
+                        model.presentHookInstalled ? s.hookInstalled : s.standby);
 
-        ImGui::Text("Window Guard: %s (Hooks: %s, Taskbar fixes: %llu, Blocked steals: %llu)  |  Audio: %s",
-                    model.keepBottom ? "Keep Bottom" : "Normal",
-                    model.windowGuardHooks ? "Active" : "Partial",
+        ImGui::Text("%s: %s (%s: %s, %s: %llu, %s: %llu)  |  %s: %s",
+                    s.windowGuardLabel,
+                    model.keepBottom ? s.keepBottomState : s.normalState,
+                    s.hooksLabel,
+                    model.windowGuardHooks ? s.active : s.partialState,
+                    s.taskbarFixesLabel,
                     static_cast<unsigned long long>(model.taskbarEnsureCount),
+                    s.blockedStealsLabel,
                     static_cast<unsigned long long>(model.blockedFocusSteals),
-                    model.audioMuted ? "Muted" : "Audible");
+                    s.audioLabel,
+                    model.audioMuted ? s.mutedState : s.audibleState);
 
         ImGui::Spacing();
         bool guard = model.inputGuard;
-        if (ImGui::Checkbox("Input Guard (suppress physical mouse LMB on Unity thread)", &guard))
+        if (ImGui::Checkbox(s.chkInputGuard, &guard))
             outActions.toggleInputGuard = true;
 
         bool keepBot = model.keepBottom;
-        if (ImGui::Checkbox("Keep Bottom (No-Focus Z-Order for Game/Console/Panel)", &keepBot))
+        if (ImGui::Checkbox(s.chkKeepBottom, &keepBot))
             outActions.toggleKeepBottom = true;
 
-        ImGui::SameLine();
         bool muted = model.audioMuted;
-        if (ImGui::Checkbox("Mute Audio (WASAPI)", &muted))
+        if (ImGui::Checkbox(s.chkMuteAudio, &muted))
             outActions.toggleMute = true;
-
-        if (ImGui::Button("Send All to Bottom"))
-            outActions.sendToBottom = true;
-        ImGui::SameLine();
-        if (ImGui::Button("Refresh Taskbar"))
-            outActions.refreshTaskbar = true;
-        ImGui::SameLine();
-        ImGui::BeginDisabled(model.telemetry.recent.empty());
-        if (ImGui::Button("Clear Recent"))
-            outActions.clearTelemetry = true;
-        ImGui::EndDisabled();
 
         if (!model.telemetry.recent.empty())
         {
             ImGui::Spacing();
-            ImGui::TextUnformatted("Recent Agent Requests");
+            ImGui::TextUnformatted(s.recentTitle);
             const ImGuiTableFlags tFlags =
                 ImGuiTableFlags_BordersInnerH |
                 ImGuiTableFlags_RowBg |
                 ImGuiTableFlags_SizingStretchProp;
             if (ImGui::BeginTable("##GakuAutoToolsRecentRequests", 4, tFlags, ImVec2(0.0f, 0.0f)))
             {
-                ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 70.0f);
-                ImGui::TableSetupColumn("Endpoint / Tool", ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 56.0f);
-                ImGui::TableSetupColumn("Latency", ImGuiTableColumnFlags_WidthFixed, 68.0f);
+                ImGui::TableSetupColumn(s.colTime, ImGuiTableColumnFlags_WidthFixed, 70.0f);
+                ImGui::TableSetupColumn(s.colEndpoint, ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn(s.colStatus, ImGuiTableColumnFlags_WidthFixed, 56.0f);
+                ImGui::TableSetupColumn(s.colLatency, ImGuiTableColumnFlags_WidthFixed, 68.0f);
                 ImGui::TableHeadersRow();
 
                 for (auto it = model.telemetry.recent.rbegin(); it != model.telemetry.recent.rend(); ++it)
