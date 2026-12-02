@@ -1,0 +1,52 @@
+{
+  "schema": "gakuloader-plugin/1",
+  "id": "gaku.autotools",
+  "kind": "plugin",
+  "systemPlugin": false,
+  "name": "GakuAutoTools",
+  "summary": "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader.",
+  "localizedSummaries": {
+    "en": "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader.",
+    "zh-Hans": "适用于 GakuLoader 的只读 UI 探测、虚拟输入与 HTTP/MCP 自动化桥接插件。",
+    "zh-Hant": "適用於 GakuLoader 的唯讀 UI 探測、虛擬輸入與 HTTP/MCP 自動化橋接外掛。",
+    "ja": "GakuLoader 向けの読み取り専用 UI プローブ、仮想入力、HTTP/MCP 自動化ブリッジプラグイン。"
+  },
+  "authors": [
+    "GakuAutoTools Contributors",
+    "crested-ezios"
+  ],
+  "license": "MIT",
+  "categories": [
+    "automation",
+    "diagnostics"
+  ],
+  "tags": [
+    "mcp",
+    "http",
+    "automation",
+    "ui-probe"
+  ],
+  "icon": "assets/GakuAutoTools-icon-light.svg",
+  "links": {
+    "repository": "https://github.com/crested-ezios/GakuAutoTools",
+    "issues": "https://github.com/crested-ezios/GakuAutoTools/issues",
+    "homepage": "https://github.com/crested-ezios/GakuAutoTools"
+  },
+  "compatibility": {
+    "minLoaderVersion": ">=1.1.0",
+    "abiVersion": 1
+  },
+  "dependencies": [],
+  "conflicts": [],
+  "release": {
+    "provider": "github-releases",
+    "assetPattern": "GakuAutoTools-*-win-x64.zip",
+    "prereleaseAssetPattern": "GakuAutoTools-*-win-x64.zip"
+  },
+  "install": {
+    "layout": "plugins-root",
+    "entryDll": "GakuAutoTools.dll",
+    "auxiliaryDlls": [],
+    "preservePaths": []
+  }
+}
