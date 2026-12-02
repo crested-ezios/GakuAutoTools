@@ -1,16 +1,40 @@
 {
   "schemaVersion": 1,
   "name": "title_to_home",
-  "description": "Navigate from Title screen (or boot) to clean HomeTopScreenPresenter, handling data download prompts, daily login bonus, and Home promo banners.",
+  "description": "Navigate from Title screen (or boot) to clean HomeTopScreenPresenter, handling Title tap retries, network timeout retry dialogs, data download prompts, daily login bonus, and Home promo banners.",
   "baseSize": [541, 961],
   "params": {
     "login_timeout_s": {
       "type": "float",
-      "default": 60.0,
+      "default": 120.0,
       "description": "Max seconds to wait for Title -> Home login and asset loading."
     }
   },
   "on_modals": [
+    {
+      "name": "retry_network_error",
+      "when": {
+        "ui_text_any": [
+          "通信错误",
+          "通信エラー",
+          "是否重试",
+          "リトライしますか",
+          "FBR_ERR_TIMEOUT",
+          "TIME_OUT",
+          "DeadlineExceeded"
+        ]
+      },
+      "actions": [
+        {
+          "action": "tap_text",
+          "text": ["是", "はい", "リトライ", "再試行", "重试", "确定", "確定", "OK"],
+          "exact": true,
+          "activate": true,
+          "wait_ms": 2000
+        }
+      ],
+      "max_triggers": 5
+    },
     {
       "name": "confirm_data_download",
       "when": {
@@ -21,10 +45,11 @@
           "action": "tap_node",
           "path": "SheetRoot/Buttons/ExecuteButton",
           "label_any": ["确定", "OK", "確定"],
+          "activate": true,
           "wait_ms": 2000
         }
       ],
-      "max_triggers": 2
+      "max_triggers": 3
     },
     {
       "name": "dismiss_confirm_dialog",
@@ -36,10 +61,11 @@
           "action": "tap_text",
           "text": ["确定", "OK", "確定"],
           "exact": true,
+          "activate": true,
           "wait_ms": 1500
         }
       ],
-      "max_triggers": 2
+      "max_triggers": 3
     }
   ],
   "steps": [
@@ -48,7 +74,8 @@
       "action": "wait_for",
       "delta_ticks": 3,
       "timeout_s": 45.0,
-      "poll_ms": 500
+      "poll_ms": 500,
+      "modal_check": false
     },
     {
       "id": "wait_title_if_not_home",
@@ -60,13 +87,79 @@
       }
     },
     {
+      "id": "wait_title_tap_ready",
+      "action": "wait_for",
+      "active_scene": "Title",
+      "ui_texts": ["TAP TO START", "タップ"],
+      "timeout_s": 15.0,
+      "poll_ms": 300,
+      "optional": true,
+      "when": {
+        "active_scene": "Title",
+        "ui_text_none": ["LOADING", "连接中", "通信中"]
+      }
+    },
+    {
       "id": "tap_title_start",
       "action": "tap_ratio",
       "rx": 0.5,
-      "ry": 0.65,
-      "wait_ms": 2000,
+      "ry": 0.807,
+      "hold_ms": 100,
+      "activate": true,
+      "wait_ms": 2500,
       "when": {
         "active_scene": "Title"
+      }
+    },
+    {
+      "id": "check_title_still_idle_1",
+      "action": "wait_for",
+      "active_scene": "Title",
+      "ui_texts": ["TAP TO START", "タップ"],
+      "timeout_s": 4.0,
+      "poll_ms": 350,
+      "optional": true,
+      "when": {
+        "active_scene": "Title"
+      }
+    },
+    {
+      "id": "tap_title_retry_1",
+      "action": "tap_ratio",
+      "rx": 0.5,
+      "ry": 0.807,
+      "hold_ms": 100,
+      "activate": true,
+      "wait_ms": 2500,
+      "when": {
+        "active_scene": "Title",
+        "prev_step_status": "ok"
+      }
+    },
+    {
+      "id": "check_title_still_idle_2",
+      "action": "wait_for",
+      "active_scene": "Title",
+      "ui_texts": ["TAP TO START", "タップ"],
+      "timeout_s": 4.0,
+      "poll_ms": 350,
+      "optional": true,
+      "when": {
+        "active_scene": "Title",
+        "prev_step_status": "ok"
+      }
+    },
+    {
+      "id": "tap_title_retry_2",
+      "action": "tap_ratio",
+      "rx": 0.5,
+      "ry": 0.807,
+      "hold_ms": 100,
+      "activate": true,
+      "wait_ms": 2500,
+      "when": {
+        "active_scene": "Title",
+        "prev_step_status": "ok"
       }
     },
     {
@@ -84,6 +177,7 @@
       "action": "tap_ratio",
       "rx": 0.5,
       "ry": 0.955,
+      "activate": true,
       "wait_ms": 1800,
       "when": {
         "top_screen": "LoginBonus"
@@ -94,6 +188,7 @@
       "action": "tap_ratio",
       "rx": 0.5,
       "ry": 0.955,
+      "activate": true,
       "wait_ms": 1800,
       "when": {
         "top_screen": "LoginBonus"
@@ -110,6 +205,7 @@
       "action": "tap_ratio",
       "rx": 0.5,
       "ry": 0.952,
+      "activate": true,
       "wait_ms": 1200,
       "when": {
         "ui_text_any": ["前往", "ガシャへ", "イベントへ", "お知らせ"]
@@ -120,6 +216,7 @@
       "action": "tap_ratio",
       "rx": 0.5,
       "ry": 0.952,
+      "activate": true,
       "wait_ms": 1200,
       "when": {
         "ui_text_any": ["前往", "ガシャへ", "イベントへ", "お知らせ"]
@@ -130,6 +227,7 @@
       "action": "tap_ratio",
       "rx": 0.5,
       "ry": 0.952,
+      "activate": true,
       "wait_ms": 900,
       "optional": true
     },
@@ -138,6 +236,7 @@
       "action": "tap_ratio",
       "rx": 0.5,
       "ry": 0.952,
+      "activate": true,
       "wait_ms": 900,
       "optional": true
     },

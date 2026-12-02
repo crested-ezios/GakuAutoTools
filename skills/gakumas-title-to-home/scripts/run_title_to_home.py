@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Navigate from Title screen to clean Home")
     ap.add_argument("--url", default=None)
     ap.add_argument("--token", default=None)
-    ap.add_argument("--login-timeout", type=float, default=60.0)
+    ap.add_argument("--login-timeout", type=float, default=120.0)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 

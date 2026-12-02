@@ -15,10 +15,11 @@ Use this skill when launching `gakumas.exe` or returning from the Title screen s
    ```powershell
    python skills/gakumas-title-to-home/scripts/run_title_to_home.py
    ```
-   Optional overrides: `--param login_timeout_s=90` or `--dry-run`.
+   Optional overrides: `--param login_timeout_s=150` or `--dry-run`.
 
 ## Embedded Guardrails & Notes
-- **No-text Title Start**: `TAP TO START` is a sprite image rather than `TMP_Text`, so the flow uses viewport ratio `tap_ratio(0.5, 0.65)` (avoiding `数据关联` top-left and `菜单` bottom-right).
+- **Title Start & Blink-Aware Retry**: `TapStartBase/TapLabel` (`"TAP TO START "` at `ry ≈ 0.807`) blinks via `CanvasGroup.alpha`, which can drop it intermittently from `ui_snapshot`. The flow waits briefly for `TAP TO START`, taps `(0.5, 0.807)` with `activate=true` (so background `keep_bottom` windows still process the tap), and automatically retries if Title remains idle.
+- **Network Timeout / Retry Dialog (`通信错误` / `FBR_ERR_TIMEOUT`)**: Handled mid-wait via `on_modals` matching `通信错误` / `通信エラー` / `是否重试` / `TIME_OUT` / `FBR_ERR_TIMEOUT` and tapping `"是"` / `"はい"` / `"リトライ"` (`activate=true`).
 - **Asset Download Popup (`数据下载` / `データダウンロード`)**: Handled automatically via `on_modals` clicking `SheetRoot/Buttons/ExecuteButton`.
 - **Login Bonus & Multi-layer Promo Banners**: `DailyLoginBonusScreenPresenter` and consecutive Home banners (both text-button banners like `"前往扭蛋"` and textless outfit banners) are dismissed safely via bottom-center `tap_ratio(0.5, 0.952)` below `"主页"`.
 - Canonical flow source: `flows/title_to_home.flow.json`.

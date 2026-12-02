@@ -294,9 +294,24 @@ def _check_condition(
     params: dict[str, Any],
     *,
     snap: dict[str, Any] | None = None,
+    prev_step_status: str = "",
+    step_statuses: dict[str, str] | None = None,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     if not cond:
         return True, "", snap
+
+    if "prev_step_status" in cond:
+        expected_prev = str(cond["prev_step_status"] or "").strip()
+        if expected_prev and prev_step_status != expected_prev:
+            return False, f"prev_step_status {prev_step_status!r} != {expected_prev!r}", snap
+
+    if "step_status" in cond and isinstance(cond["step_status"], dict):
+        ss_spec = cond["step_status"]
+        target_id = str(ss_spec.get("id") or "").strip()
+        expected_st = str(ss_spec.get("status") or "").strip()
+        actual_st = (step_statuses or {}).get(target_id, "")
+        if target_id and expected_st and actual_st != expected_st:
+            return False, f"step {target_id!r} status {actual_st!r} != {expected_st!r}", snap
 
     if "param_truthy" in cond:
         p = str(cond["param_truthy"])
@@ -415,9 +430,12 @@ class FlowExecutor:
         actor_ready = step.get("actor_ready")
         physics_ready = step.get("physics_ready")
         delta_ticks = int(step.get("delta_ticks") or 0)
+        modal_enabled = bool(step.get("modal_check", True))
+        has_modals = bool(self.flow.get("on_modals"))
 
         # Fast-path delegate when single plain wait_for condition fits client.wait_for
-        if len(ui_texts) <= 1 and not gone_texts:
+        # and no flow-level modal guards need mid-wait polling.
+        if len(ui_texts) <= 1 and not gone_texts and not (modal_enabled and has_modals):
             return self.client.wait_for(
                 active_scene=active_scene,
                 top_screen=top_screen,
@@ -432,45 +450,82 @@ class FlowExecutor:
 
         timeout_s = float(step.get("timeout_s", 15.0))
         poll_s = max(0.1, min(2.0, float(step.get("poll_ms", 400)) / 1000.0))
-        deadline = time.monotonic() + max(0.5, min(60.0, timeout_s))
+        deadline = time.monotonic() + max(0.5, min(300.0, timeout_s))
         start = time.monotonic()
         last_reason = ""
+        base_ticks: int | None = None
+
+        cond: dict[str, Any] = {}
+        if active_scene:
+            cond["active_scene"] = active_scene
+        if top_screen:
+            cond["top_screen"] = top_screen
+        if ui_texts:
+            cond["ui_text_any"] = ui_texts
+        if gone_texts:
+            cond["ui_text_none"] = gone_texts
+        if motion_ready is not None:
+            cond["motion_ready"] = bool(motion_ready)
+        if step.get("exact") is not None:
+            cond["exact"] = bool(step.get("exact"))
+
+        need_ui = bool(active_scene or top_screen or ui_texts or gone_texts)
+        need_status = bool(delta_ticks > 0 or (modal_enabled and has_modals))
+
         while True:
-            cond: dict[str, Any] = {}
-            if active_scene:
-                cond["active_scene"] = active_scene
-            if top_screen:
-                cond["top_screen"] = top_screen
-            if ui_texts:
-                cond["ui_text_any"] = ui_texts
-            if gone_texts:
-                cond["ui_text_none"] = gone_texts
-            if motion_ready is not None:
-                cond["motion_ready"] = bool(motion_ready)
-            if step.get("exact") is not None:
-                cond["exact"] = bool(step.get("exact"))
+            ok_cond = True
+            reason = ""
+            snap: dict[str, Any] | None = None
+            st: dict[str, Any] | None = None
+            try:
+                with self.client.recorder.internal_probe():
+                    if need_status:
+                        st = self.client.status()
+                        if base_ticks is None:
+                            base_ticks = int(st.get("ticks") or 0)
+                        if delta_ticks > 0 and (int(st.get("ticks") or 0) - base_ticks) < delta_ticks:
+                            ok_cond = False
+                            reason = f"ticks delta {(int(st.get('ticks') or 0) - base_ticks)} < {delta_ticks}"
 
-            with self.client.recorder.internal_probe():
-                ok_cond, reason, snap = _check_condition(self.client, cond, self.params)
-            if ok_cond and (actor_ready or physics_ready or delta_ticks > 0):
-                sub_res = self.client.wait_for(
-                    actor_ready=bool(actor_ready) if actor_ready is not None else None,
-                    physics_ready=bool(physics_ready) if physics_ready is not None else None,
-                    delta_ticks=delta_ticks,
-                    timeout_s=1.0,
-                    poll_ms=200,
-                )
-                ok_cond = bool(sub_res.get("ok"))
-                if not ok_cond:
-                    reason = str(sub_res.get("error") or "status condition false")
+                    can_check_modals = bool(
+                        modal_enabled
+                        and has_modals
+                        and (need_ui or (st is not None and bool(st.get("runtimeReady"))))
+                    )
+                    if need_ui or can_check_modals:
+                        snap = self.client.ui_snapshot(include_buttons=True)
 
-            if ok_cond:
-                return {
-                    "ok": True,
-                    "elapsedMs": int((time.monotonic() - start) * 1000),
-                    "activeScene": str((snap or {}).get("activeScene") or ""),
-                    "topScreen": str((snap or {}).get("topScreen") or ""),
-                }
+                    if ok_cond and cond:
+                        ok_cond, reason, snap = _check_condition(self.client, cond, self.params, snap=snap)
+
+                    if ok_cond and (actor_ready is not None or physics_ready):
+                        sub_res = self.client.wait_for(
+                            actor_ready=bool(actor_ready) if actor_ready is not None else None,
+                            physics_ready=bool(physics_ready) if physics_ready is not None else None,
+                            timeout_s=0.5,
+                            poll_ms=150,
+                        )
+                        ok_cond = bool(sub_res.get("ok"))
+                        if not ok_cond:
+                            reason = str(sub_res.get("error") or "status condition false")
+
+                if ok_cond:
+                    return {
+                        "ok": True,
+                        "elapsedMs": int((time.monotonic() - start) * 1000),
+                        "activeScene": str((snap or {}).get("activeScene") or ""),
+                        "topScreen": str((snap or {}).get("topScreen") or ""),
+                    }
+
+                if can_check_modals and snap is not None:
+                    handled, _ = self._try_handle_modals(snap=snap)
+                    if handled:
+                        time.sleep(0.25)
+                        continue
+            except GakuClientError as e:
+                ok_cond = False
+                reason = str(e)
+
             last_reason = reason
             if time.monotonic() >= deadline:
                 return {
@@ -689,17 +744,23 @@ class FlowExecutor:
             return {"ok": True, "sleptMs": ms}
         return {"ok": False, "error": f"Unsupported action: {action!r}"}
 
-    def _try_handle_modals(self, *, depth: int = 0) -> tuple[bool, list[dict[str, Any]]]:
+    def _try_handle_modals(
+        self,
+        *,
+        depth: int = 0,
+        snap: dict[str, Any] | None = None,
+    ) -> tuple[bool, list[dict[str, Any]]]:
         if depth >= 2:
             return False, []
         modals = self.flow.get("on_modals") or []
         if not modals:
             return False, []
-        try:
-            with self.client.recorder.internal_probe():
-                snap = self.client.ui_snapshot(include_buttons=True)
-        except GakuClientError:
-            return False, []
+        if snap is None:
+            try:
+                with self.client.recorder.internal_probe():
+                    snap = self.client.ui_snapshot(include_buttons=True)
+            except GakuClientError:
+                return False, []
 
         handled_records: list[dict[str, Any]] = []
         for idx, rule in enumerate(modals):
@@ -732,6 +793,8 @@ class FlowExecutor:
     def run(self) -> dict[str, Any]:
         started = time.monotonic()
         step_results: list[dict[str, Any]] = []
+        step_statuses: dict[str, str] = {}
+        prev_step_status = ""
 
         for idx, raw_step in enumerate(self.flow.get("steps") or []):
             step = substitute_placeholders(raw_step, self.params)
@@ -739,9 +802,17 @@ class FlowExecutor:
             action = str(step.get("action") or "")
 
             if "when" in step and isinstance(step["when"], dict):
-                ok_when, why_skip, _ = _check_condition(self.client, step["when"], self.params)
+                ok_when, why_skip, _ = _check_condition(
+                    self.client,
+                    step["when"],
+                    self.params,
+                    prev_step_status=prev_step_status,
+                    step_statuses=step_statuses,
+                )
                 if not ok_when:
                     step_results.append({"id": step_id, "action": action, "status": "skipped", "reason": why_skip})
+                    step_statuses[step_id] = "skipped"
+                    prev_step_status = "skipped"
                     continue
 
             max_retries = max(0, int(step.get("retry", 0)))
@@ -766,7 +837,7 @@ class FlowExecutor:
                 if last_res.get("ok", True):
                     break
 
-                if modal_enabled and modal_retries < 2:
+                if modal_enabled and modal_retries < int(step.get("max_modal_retries", 5)):
                     handled, _ = self._try_handle_modals()
                     if handled:
                         modal_retries += 1
@@ -783,15 +854,18 @@ class FlowExecutor:
             if ok_step and int(step.get("post_wait_ms", 0)) > 0:
                 time.sleep(min(15.0, int(step["post_wait_ms"]) / 1000.0))
 
+            step_status = "ok" if ok_step else ("optional_failed" if step.get("optional") else "failed")
             rec: dict[str, Any] = {
                 "id": step_id,
                 "action": action,
-                "status": "ok" if ok_step else ("optional_failed" if step.get("optional") else "failed"),
+                "status": step_status,
                 "attempts": attempts,
                 "elapsedMs": elapsed_ms,
                 "detail": last_res,
             }
             step_results.append(rec)
+            step_statuses[step_id] = step_status
+            prev_step_status = step_status
 
             if not ok_step and not step.get("optional"):
                 fail_out: dict[str, Any] = {

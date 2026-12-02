@@ -413,6 +413,154 @@ class FlowAndTraceTests(unittest.TestCase):
             rc = flow_runner_main(["run", str(flows_dir / "title_only.flow.json"), "--dry-run", "--json"])
             self.assertEqual(rc, 0)
 
+    def test_title_to_home_retries_title_tap_and_handles_timeout_modal_during_wait(self) -> None:
+        title_state = {
+            "scene": "Title",
+            "top_screen": "",
+            "ticks": 200,
+            "tap_count": 0,
+            "snapshot_calls": 0,
+            "error_modal": False,
+            "error_retried": False,
+            "transient_503": True,
+            "promo_open": False,
+            "taps": [],
+        }
+
+        class TitleHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def _send_json(self, code: int, obj: dict) -> None:
+                raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):  # noqa: N802
+                u = urlparse(self.path)
+                if u.path == "/health":
+                    self._send_json(200, {"ok": True, "clientWidth": 541, "clientHeight": 961})
+                elif u.path == "/status":
+                    title_state["ticks"] += 5
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "ticks": title_state["ticks"],
+                            "clientWidth": 541,
+                            "clientHeight": 961,
+                            "runtimeReady": True,
+                            "windowFound": True,
+                        },
+                    )
+                elif u.path == "/ui/snapshot":
+                    title_state["snapshot_calls"] += 1
+                    if title_state["scene"] == "Title" and title_state["error_modal"] and title_state["transient_503"]:
+                        title_state["transient_503"] = False
+                        self._send_json(503, {"ok": False, "error": "Timed out waiting for Unity main thread"})
+                        return
+                    texts = []
+                    if title_state["scene"] == "Title":
+                        if title_state["error_modal"]:
+                            texts.extend(
+                                [
+                                    {"text": "通信错误", "path": "SheetRoot/Title", "center": [270, 704]},
+                                    {"text": "是否重试？\n( FBR_ERR_TIMEOUT )", "path": "ContentRoot/Description", "center": [270, 778]},
+                                    {"text": "取消", "path": "Cancel/Main/Text", "center": [180, 870]},
+                                    {"text": "是", "path": "Execute/Main/Text", "center": [393, 870]},
+                                ]
+                            )
+                        elif title_state["tap_count"] < 2:
+                            # Blinking TAP TO START: drop every 2nd snapshot on Title to mimic CanvasGroup alpha blink
+                            if title_state["snapshot_calls"] % 2 == 1:
+                                texts.append(
+                                    {
+                                        "text": "TAP TO START ",
+                                        "path": "Canvas/TapToStartArea/TapStartBase/TapLabel",
+                                        "rect": [120, 763, 300, 27],
+                                        "center": [270, 776],
+                                    }
+                                )
+                    elif title_state["scene"] == "Home":
+                        if title_state["promo_open"]:
+                            texts.append({"text": "前往扭蛋", "path": "Banner/Button/Label", "center": [270, 820]})
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "runtimeReady": True,
+                            "activeScene": title_state["scene"],
+                            "topScreen": title_state["top_screen"],
+                            "clientWidth": 541,
+                            "clientHeight": 961,
+                            "texts": texts,
+                            "buttons": [],
+                        },
+                    )
+                else:
+                    self._send_json(404, {"ok": False, "error": "not found"})
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if self.path == "/input/tap":
+                    title_state["taps"].append(body)
+                    x, y = int(body.get("x", 0)), int(body.get("y", 0))
+                    if title_state["scene"] == "Title" and not title_state["error_modal"]:
+                        if 100 <= x <= 440 and 740 <= y <= 820:
+                            title_state["tap_count"] += 1
+                            if title_state["tap_count"] >= 2:
+                                title_state["error_modal"] = True
+                    elif title_state["scene"] == "Title" and title_state["error_modal"]:
+                        if 340 <= x <= 450 and 840 <= y <= 900:
+                            title_state["error_modal"] = False
+                            title_state["error_retried"] = True
+                            title_state["scene"] = "Home"
+                            title_state["top_screen"] = "HomeTopScreenPresenter"
+                            title_state["promo_open"] = True
+                    elif title_state["scene"] == "Home" and title_state["promo_open"]:
+                        if 200 <= x <= 340 and 880 <= y <= 950:
+                            title_state["promo_open"] = False
+                    self._send_json(200, {"ok": True, **body})
+                else:
+                    self._send_json(404, {"ok": False, "error": "not found"})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), TitleHandler)
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        try:
+            cli = GakuAutoToolsClient(base_url=f"http://127.0.0.1:{srv.server_port}", token="")
+            flow_doc = json.loads((HERE.parent / "flows" / "title_to_home.flow.json").read_text(encoding="utf-8"))
+            # Shrink sleep waits for fast unit execution while keeping exact step structure
+            for st in flow_doc["steps"]:
+                if "wait_ms" in st:
+                    st["wait_ms"] = 50
+                if st["id"] in ("wait_runtime_alive", "wait_title_if_not_home", "wait_home_scene"):
+                    st["timeout_s"] = 5.0
+                    st["poll_ms"] = 100
+                elif st["id"].startswith("check_title_still_idle"):
+                    st["timeout_s"] = 1.0
+                    st["poll_ms"] = 100
+            for m in flow_doc["on_modals"]:
+                for act in m["actions"]:
+                    if "wait_ms" in act:
+                        act["wait_ms"] = 50
+
+            res = run_flow(cli, flow_doc, capture_on_fail=False)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(title_state["error_retried"])
+            self.assertGreaterEqual(title_state["tap_count"], 2)
+            self.assertEqual([m["name"] for m in res["modalsHandled"]], ["retry_network_error"])
+            self.assertTrue(all(t.get("activate") is True for t in title_state["taps"]))
+            self.assertEqual(title_state["scene"], "Home")
+            self.assertFalse(title_state["promo_open"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

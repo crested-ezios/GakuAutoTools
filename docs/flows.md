@@ -57,7 +57,7 @@
 
 ### Common Step & Guard Fields
 
-- `when`: Skip condition evaluated before execution (`active_scene`, `active_scene_not`, `top_screen`, `top_screen_not`, `ui_text`, `ui_text_any`, `ui_text_none`, `motion_ready`, `param_truthy`, `param_equals`)
+- `when`: Skip condition evaluated before execution (`active_scene`, `active_scene_not`, `top_screen`, `top_screen_not`, `ui_text`, `ui_text_any`, `ui_text_none`, `motion_ready`, `param_truthy`, `param_equals`, `prev_step_status`, `step_status`)
 - `optional`: Continue flow instead of failing when `true`
 - `retry` / `retry_delay_ms` / `post_wait_ms` / `modal_check` (`true` by default)
 - Placeholder substitution: `${param}` resolves recursively; exact single-token `"${param}"` preserves `int`/`float`/`bool`/`list` types.
@@ -66,5 +66,5 @@
 
 ## 3. Bundled Flows & Skills
 
-- [`flows/title_to_home.flow.json`](../flows/title_to_home.flow.json) / [`skills/gakumas-title-to-home`](../skills/gakumas-title-to-home/SKILL.md): Boots from Title (`tap_ratio` on image-only `TAP TO START`), confirms `数据下载`, dismisses `LoginBonus` & consecutive Home banners safely, and verifies `HomeTopScreenPresenter`.
+- [`flows/title_to_home.flow.json`](../flows/title_to_home.flow.json) / [`skills/gakumas-title-to-home`](../skills/gakumas-title-to-home/SKILL.md): Boots from Title (waits for `TAP TO START`, taps `(0.5, 0.807)` with `activate: true` and idle retries), handles network timeout retry popups (`通信错误` / `FBR_ERR_TIMEOUT` → `是`), confirms `数据下载`, dismisses `LoginBonus` & consecutive Home banners safely, and verifies `HomeTopScreenPresenter`.
 - [`flows/home_to_dance_room.flow.json`](../flows/home_to_dance_room.flow.json) / [`skills/gakumas-dance-room-repro`](../skills/gakumas-dance-room-repro/SKILL.md): Navigates Home → Menu → Photography → Idol Photography → 3-person Dance Practice Room (`舞蹈训练室` / `ダンスレッスン室`), preserves custom idols or falls back to `随机设置` when empty, waits for `motion_ready` + `actor_ready`, and optionally runs `repro_bundle`.

@@ -1449,7 +1449,7 @@ class GakuAutoToolsClient:
         poll_ms: int = 400,
     ) -> dict[str, Any]:
         """Poll status / UI / physics until requested conditions hold or timeout expires."""
-        deadline = time.monotonic() + max(0.5, min(60.0, float(timeout_s)))
+        deadline = time.monotonic() + max(0.5, min(300.0, float(timeout_s)))
         interval_s = max(0.1, min(2.0, float(poll_ms) / 1000.0))
         start = time.monotonic()
         base_ticks: int | None = None
