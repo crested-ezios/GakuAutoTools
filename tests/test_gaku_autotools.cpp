@@ -16,6 +16,7 @@
 #include "../include/GakuPaths.h"
 #include "../include/GakuAutoToolsRegistry.h"
 #include "../src/Config.hpp"
+#include "../src/DesktopUiPanel.hpp"
 #include "../src/JsonWriter.hpp"
 #include "../src/PresentCapture.hpp"
 #include "../src/ToolRegistry.hpp"
@@ -807,6 +808,43 @@ namespace
         fakeUnity.join();
         std::printf("[PASS] WindowGuard cross-thread async & SWP_ASYNCWINDOWPOS deadlock regression\n");
     }
+
+    void TestDesktopUiPanelStringsAndFormatting()
+    {
+        const auto& en = GakuAutoTools::GetDesktopUiStrings(GAKU_LANGUAGE_ENGLISH);
+        assert(std::strcmp(en.httpServerLabel, "HTTP server") == 0);
+        assert(std::strcmp(en.online, "Online") == 0);
+        assert(std::strcmp(en.offline, "Offline") == 0);
+        assert(std::strcmp(en.agentStateLabel, "Agent state") == 0);
+        assert(std::strcmp(en.activePrefix, "Active") == 0);
+        assert(std::strcmp(en.idlePrefix, "Idle") == 0);
+        assert(std::strcmp(en.recentTitle, "Recent requests") == 0);
+        assert(std::strcmp(en.chkInputGuard, "Input guard###InputGuard") == 0);
+        assert(std::strcmp(en.chkKeepBottom, "Keep bottom###KeepBottom") == 0);
+        assert(std::strcmp(en.chkMuteAudio, "Mute audio###MuteAudio") == 0);
+
+        const auto& zhHans = GakuAutoTools::GetDesktopUiStrings(GAKU_LANGUAGE_SIMPLIFIED_CHINESE);
+        assert(std::strcmp(zhHans.chkInputGuard, "输入保护###InputGuard") == 0);
+        assert(std::strcmp(zhHans.chkKeepBottom, "保持置底###KeepBottom") == 0);
+        assert(std::strcmp(zhHans.chkMuteAudio, "静音音频###MuteAudio") == 0);
+
+        for (uint32_t lang : {GAKU_LANGUAGE_ENGLISH, GAKU_LANGUAGE_SIMPLIFIED_CHINESE,
+                              GAKU_LANGUAGE_TRADITIONAL_CHINESE, GAKU_LANGUAGE_JAPANESE})
+        {
+            const auto& s = GakuAutoTools::GetDesktopUiStrings(lang);
+            assert(s.tipInputGuard && s.tipInputGuard[0] != '\0');
+            assert(s.tipKeepBottom && s.tipKeepBottom[0] != '\0');
+            assert(s.tipMuteAudio && s.tipMuteAudio[0] != '\0');
+        }
+
+        GakuAutoTools::AgentTelemetrySnapshot snap{};
+        const std::string idle = GakuAutoTools::FormatActivitySummary(snap, 1000ULL, en);
+        assert(idle.find("Idle") == 0);
+        snap.inFlight = 1;
+        const std::string active = GakuAutoTools::FormatActivitySummary(snap, 1000ULL, en);
+        assert(active.find("Active") == 0);
+        std::printf("[PASS] DesktopUiPanel 4-language strings, tooltips & Sentence case\n");
+    }
 }
 
 int main()
@@ -818,6 +856,7 @@ int main()
     TestPresentCapturePixelsAndResize();
     TestMainThreadTimeoutAndCancellation();
     TestWindowGuardCrossThreadNoDeadlock();
+    TestDesktopUiPanelStringsAndFormatting();
 
     const uint16_t testPort = 17199;
     SetEnvironmentVariableW(L"GAKU_AUTOTOOLS_PORT", L"17199");
