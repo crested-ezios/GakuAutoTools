@@ -826,7 +826,7 @@ def handle_rpc_ex(client: GakuAutoToolsClient, msg: dict[str, Any]) -> tuple[dic
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {"listChanged": True}},
-                "serverInfo": {"name": "gaku-autotools", "version": "0.1.0"},
+                "serverInfo": {"name": "gaku-autotools", "version": "0.2.0"},
             },
         }, []
 

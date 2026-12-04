@@ -877,7 +877,7 @@ int main()
     assert(queryFn(GAKU_ABI_VERSION, 8u, &desc) == GAKU_E_SIZE);
     assert(queryFn(GAKU_ABI_VERSION, sizeof(desc), &desc) == GAKU_OK);
     assert(std::strcmp(desc.id, "gaku.autotools") == 0);
-    assert(desc.version && std::strcmp(desc.version, "0.1.0") == 0);
+    assert(desc.version && std::strcmp(desc.version, "0.2.0") == 0);
     assert(desc.activate != nullptr && desc.onTick != nullptr && desc.shutdown != nullptr);
     std::printf("[PASS] GakuPlugin_Query ABI v1 validation\n");
 
@@ -889,6 +889,10 @@ int main()
     assert(queryMetaFn(999u, sizeof(meta), &meta) == GAKU_E_VERSION);
     assert(queryMetaFn(GAKU_METADATA_ABI_VERSION, sizeof(meta), nullptr) == GAKU_E_INVALID_ARGUMENT);
     assert(queryMetaFn(GAKU_METADATA_ABI_VERSION, 8u, &meta) == GAKU_E_SIZE);
+    assert(queryMetaFn(GAKU_METADATA_ABI_VERSION, GAKU_METADATA_V1_BASE_SIZE - 1u, &meta) == GAKU_E_SIZE);
+    assert(queryMetaFn(GAKU_METADATA_ABI_VERSION, GAKU_METADATA_V1_BASE_SIZE, &meta) == GAKU_OK);
+    assert(meta.structSize == GAKU_METADATA_V1_BASE_SIZE);
+    meta = {};
     assert(queryMetaFn(GAKU_METADATA_ABI_VERSION, sizeof(meta), &meta) == GAKU_OK);
     assert(meta.abiVersion == GAKU_METADATA_ABI_VERSION);
     assert(meta.structSize == sizeof(GakuPluginMetadataV1));

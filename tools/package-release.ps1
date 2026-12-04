@@ -3,7 +3,7 @@
 # NOTE: Keep this script strictly ASCII-only (Windows PowerShell 5.1 ANSI parsing).
 [CmdletBinding()]
 param(
-    [string]$Version = '0.1.0',
+    [string]$Version = '0.2.0',
     [switch]$BuildNative,
     [string]$OutputDir = ''
 )
@@ -107,14 +107,16 @@ New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 # 1. Native plugin layout
 Copy-FileChecked -Source $dllSource -Destination (Join-Path $stageDir 'GakuLoader\plugins\GakuAutoTools.dll')
 
-# 2. Root files
-foreach ($rootFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'README.zh-CN.md', 'mcp_config.example.json')) {
+# 2. Root files (placed under plugin-scoped directory to prevent cross-plugin ownership collisions) and embedded manifest
+foreach ($rootFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'README.zh-CN.md')) {
     $src = Join-Path $repoRoot $rootFile
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
         throw "Missing required root file: $src"
     }
-    Copy-FileChecked -Source $src -Destination (Join-Path $stageDir $rootFile)
+    Copy-FileChecked -Source $src -Destination (Join-Path $stageDir (Join-Path 'GakuLoader\plugins\GakuAutoTools' $rootFile))
 }
+Copy-FileChecked -Source (Join-Path $repoRoot 'mcp_config.example.json') -Destination (Join-Path $stageDir 'mcp_config.example.json')
+Copy-FileChecked -Source (Join-Path $repoRoot 'gakuloader-plugin.json') -Destination (Join-Path $stageDir 'gakuloader-plugin.json')
 
 # 3. Companion directories (python/, flows/, skills/, docs/, assets/) - exclude caches & tests
 $dirSpecs = @(
@@ -166,9 +168,9 @@ $checksumLines = @()
 foreach ($artifact in @($standaloneDll, $zipPath)) {
     $info = Get-Item -LiteralPath $artifact
     $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
-    $checksumLines += ("{0}  {1}  ({2} B)" -f $hash, $info.Name, $info.Length)
+    $checksumLines += ("{0}  {1}" -f $hash, $info.Name)
     Write-Host ("Artifact: {0} ({1:N0} B) sha256={2}" -f $info.Name, $info.Length, $hash) -ForegroundColor Cyan
 }
-$checksumPath = Join-Path $OutputDir 'checksums.txt'
+$checksumPath = Join-Path $OutputDir 'SHA256SUMS.txt'
 [System.IO.File]::WriteAllLines($checksumPath, $checksumLines, [System.Text.Encoding]::ASCII)
 Write-Host ("Packaged release artifacts in: {0}" -f $OutputDir) -ForegroundColor Green

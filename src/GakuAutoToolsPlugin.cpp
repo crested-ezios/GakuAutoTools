@@ -1149,7 +1149,7 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_QueryMetadata(
 {
     if (requestedAbi != GAKU_METADATA_ABI_VERSION) return GAKU_E_VERSION;
     if (!output) return GAKU_E_INVALID_ARGUMENT;
-    if (outputSize < sizeof(GakuPluginMetadataV1)) return GAKU_E_SIZE;
+    if (outputSize < GAKU_METADATA_V1_BASE_SIZE) return GAKU_E_SIZE;
 
     static const GakuPluginLocalizedTextV1 kLocalizedSummaries[] = {
         {"en", "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader."},
@@ -1158,32 +1158,30 @@ extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_QueryMetadata(
         {"ja", "GakuLoader 向けの読み取り専用 UI プローブ、仮想入力、HTTP/MCP 自動化ブリッジプラグイン。"},
     };
 
-    const GakuPluginMetadataV1 metadata{
-        GAKU_METADATA_ABI_VERSION,
-        sizeof(GakuPluginMetadataV1),
-        "crested-ezios",
-        0u,
-        0u,
-        nullptr,
-        "",
-        "stable",
-        "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader.",
-        static_cast<uint32_t>(std::size(kLocalizedSummaries)),
-        0u,
-        kLocalizedSummaries,
-        "https://github.com/crested-ezios/GakuAutoTools",
-        "https://github.com/crested-ezios/GakuAutoTools/releases",
-        "https://github.com/crested-ezios/GakuAutoTools/issues",
-        "MIT",
-        "1.1.0",
-        0u,
-        0u,
-        nullptr,
-        0u,
-        0u,
-        nullptr,
-    };
-    *output = metadata;
+    const uint32_t negotiatedSize = (outputSize >= sizeof(GakuPluginMetadataV1))
+        ? static_cast<uint32_t>(sizeof(GakuPluginMetadataV1))
+        : static_cast<uint32_t>(GAKU_METADATA_V1_BASE_SIZE);
+    GakuPluginMetadataV1 metadata{};
+    metadata.abiVersion = GAKU_METADATA_ABI_VERSION;
+    metadata.structSize = negotiatedSize;
+    metadata.originalAuthor = "crested-ezios";
+    metadata.maintainerCount = 0u;
+    metadata.maintainers = nullptr;
+    metadata.subVersion = "";
+    metadata.releaseChannel = "stable";
+    metadata.summary = "Read-only UI probe, virtual input, and HTTP/MCP automation bridge for GakuLoader.";
+    metadata.localizedSummaryCount = static_cast<uint32_t>(std::size(kLocalizedSummaries));
+    metadata.localizedSummaries = kLocalizedSummaries;
+    metadata.repositoryUrl = "https://github.com/crested-ezios/GakuAutoTools";
+    metadata.releaseUrl = "https://github.com/crested-ezios/GakuAutoTools/releases";
+    metadata.issuesUrl = "https://github.com/crested-ezios/GakuAutoTools/issues";
+    metadata.license = "MIT";
+    metadata.minLoaderVersion = "1.1.0";
+    metadata.dependencyCount = 0u;
+    metadata.dependencies = nullptr;
+    metadata.auxiliaryDllCount = 0u;
+    metadata.auxiliaryDlls = nullptr;
+    std::memcpy(output, &metadata, negotiatedSize);
     return GAKU_OK;
 }
 
