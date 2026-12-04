@@ -95,6 +95,7 @@
     <ClInclude Include="src\GkJsonLite.hpp" />
     <ClInclude Include="src\HttpServer.hpp" />
     <ClInclude Include="src\Il2CppUiProbe.hpp" />
+    <ClInclude Include="src\Il2CppGameState.inl" />
     <ClInclude Include="src\JsonWriter.hpp" />
     <ClInclude Include="src\MainThread.hpp" />
     <ClInclude Include="src\PresentCapture.hpp" />
