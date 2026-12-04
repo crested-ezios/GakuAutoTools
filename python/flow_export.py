@@ -219,7 +219,7 @@ def build_flow_from_trace(
                 }
         elif op == "wait_for":
             step = {"action": "wait_for"}
-            for k in ("active_scene", "top_screen", "ui_text", "motion_ready", "actor_ready", "physics_ready", "delta_ticks", "timeout_s"):
+            for k in ("active_scene", "top_screen", "ui_text", "live_state", "motion_ready", "actor_ready", "physics_ready", "delta_ticks", "timeout_s"):
                 if k in args and args[k] not in (None, "", 0, False):
                     step[k] = args[k]
                 elif k in ("motion_ready", "actor_ready", "physics_ready") and k in args:

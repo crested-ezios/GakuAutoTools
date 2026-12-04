@@ -45,6 +45,9 @@ class _MockState:
         self.frame_raw_404: bool = False
         self.token: str | None = "test-tok"
         self.ui_503_once: bool = False
+        self.game_state_available: bool = True
+        self.game_state_reads: int = 0
+        self.ui_snapshot_reads: int = 0
         self.frame_seq: int = 0
         self.status_calls: int = 0
         self.frame_source: str = "present"
@@ -225,7 +228,18 @@ def _make_handler(state: _MockState):
                 )
             elif u.path == "/tools":
                 self._send_json(200, {"ok": True, "tools": state.dynamic_tools})
+            elif u.path == "/game/state" and state.game_state_available:
+                state.game_state_reads += 1
+                self._send_json(200, {
+                    "ok": True,
+                    "activeScene": "LiveScene",
+                    "mode": "panorama_live",
+                    "live": {"present": True, "state": "paused", "timelineSeconds": 12.5},
+                    "actorSource": "liveBinder",
+                    "actors": [{"index": 0, "name": "Actor1"}],
+                })
             elif u.path == "/ui/snapshot":
+                state.ui_snapshot_reads += 1
                 if state.ui_503_once:
                     state.ui_503_once = False
                     self._send_json(503, {"ok": False, "error": "Timed out waiting for Unity main thread"})
@@ -639,6 +653,33 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
             res_bom = configure_gakuloader_profile(bom_ini, "hiro")
             self.assertEqual(res_bom["plugins"]["GakuAutoTools.dll"], "true")
             self.assertIn("[appearance]", bom_ini.read_text(encoding="utf-8-sig"))
+
+    def test_native_game_state_and_live_wait(self) -> None:
+        def call(name: str, arguments: dict) -> tuple[bool, dict]:
+            result = handle_rpc(self.client, {
+                "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            })["result"]
+            return result["isError"], json.loads(result["content"][0]["text"])
+
+        failed, state = call("gaku_game_state", {})
+        self.assertFalse(failed)
+        self.assertEqual(state["mode"], "panorama_live")
+        self.assertEqual(state["live"]["timelineSeconds"], 12.5)
+        self.assertEqual(state["actors"][0]["index"], 0)
+
+        failed, wait = call("gaku_wait_for", {"active_scene": "LiveScene", "live_state": "paused"})
+        self.assertFalse(failed)
+        self.assertEqual(wait["gameState"], state)
+        self.assertEqual(self.state.game_state_reads, 2)
+        self.assertEqual(self.state.ui_snapshot_reads, 0)
+        self.assertEqual(self.state.taps, [])
+
+        self.state.game_state_available = False
+        failed, response = call("gaku_wait_for", {"live_state": "paused"})
+        self.assertTrue(failed)
+        self.assertIn("/game/state", response["error"])
+        self.assertEqual(self.state.ui_snapshot_reads, 0)
 
     def test_compact_snapshot_tap_text_wait_diff_and_log(self) -> None:
         self.state.ui_503_once = True

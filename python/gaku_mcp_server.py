@@ -90,6 +90,12 @@ def _static_tool_defs() -> list[dict[str, Any]]:
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
+            "name": "gaku_game_state",
+            "description": "Read the native scene, mode, Live state, timeline time, and actor list. Runs on Unity's main thread.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": True},
+        },
+        {
             "name": "gaku_ui_snapshot",
             "description": "Read active visible Unity UI texts/buttons with coordinates. Defaults to compact mode (deduped, on-screen, without verbose paths) to minimize tokens.",
             "inputSchema": {
@@ -148,13 +154,15 @@ def _static_tool_defs() -> list[dict[str, Any]]:
         },
         {
             "name": "gaku_wait_for",
-            "description": "Wait for game scene, topScreen, UI text, motion_ready, actor_ready, physics_ready, or tick progress without external timer turns.",
+            "description": "Wait for native scene or Live state, topScreen, UI text, readiness, or tick progress.",
+            "annotations": {"readOnlyHint": True},
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "active_scene": {"type": "string", "default": ""},
                     "top_screen": {"type": "string", "default": ""},
                     "ui_text": {"type": "string", "default": ""},
+                    "live_state": {"type": "string", "enum": ["inactive", "not_started", "playing", "paused", "ended"]},
                     "motion_ready": {"type": "boolean"},
                     "actor_ready": {"type": "boolean"},
                     "physics_ready": {"type": "boolean"},
@@ -542,6 +550,10 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
             st.setdefault("defaults", merged)
             return st, False
 
+        if name == "gaku_game_state":
+            res = client.game_state()
+            return res, not bool(res.get("ok"))
+
         if name == "gaku_ui_snapshot":
             include_buttons = bool(a.get("include_buttons", False))
             raw = client.ui_snapshot(
@@ -593,6 +605,7 @@ def dispatch_tool(client: GakuAutoToolsClient, name: str, args: dict[str, Any] |
                 active_scene=str(a.get("active_scene", "")),
                 top_screen=str(a.get("top_screen", "")),
                 ui_text=str(a.get("ui_text", "")),
+                live_state=str(a.get("live_state") or ""),
                 motion_ready=bool(a["motion_ready"]) if "motion_ready" in a and a["motion_ready"] is not None else None,
                 actor_ready=bool(a["actor_ready"]) if "actor_ready" in a and a["actor_ready"] is not None else None,
                 physics_ready=bool(a["physics_ready"]) if "physics_ready" in a and a["physics_ready"] is not None else None,

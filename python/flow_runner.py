@@ -426,6 +426,7 @@ class FlowExecutor:
         gone_texts = _as_str_list(step.get("ui_text_gone"))
         active_scene = str(step.get("active_scene") or "").strip()
         top_screen = str(step.get("top_screen") or "").strip()
+        live_state = str(step.get("live_state") or "").strip()
         motion_ready = step.get("motion_ready")
         actor_ready = step.get("actor_ready")
         physics_ready = step.get("physics_ready")
@@ -440,6 +441,7 @@ class FlowExecutor:
                 active_scene=active_scene,
                 top_screen=top_screen,
                 ui_text=ui_texts[0] if ui_texts else "",
+                live_state=live_state,
                 motion_ready=bool(motion_ready) if motion_ready is not None else None,
                 actor_ready=bool(actor_ready) if actor_ready is not None else None,
                 physics_ready=bool(physics_ready) if physics_ready is not None else None,
@@ -497,6 +499,12 @@ class FlowExecutor:
 
                     if ok_cond and cond:
                         ok_cond, reason, snap = _check_condition(self.client, cond, self.params, snap=snap)
+
+                    if ok_cond and live_state:
+                        live = self.client.game_state().get("live", {})
+                        ok_cond = live.get("state") == live_state
+                        if not ok_cond:
+                            reason = f"Live state {live.get('state', 'unknown')} != {live_state}"
 
                     if ok_cond and (actor_ready is not None or physics_ready):
                         sub_res = self.client.wait_for(
