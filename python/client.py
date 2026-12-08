@@ -778,6 +778,11 @@ class GakuAutoToolsClient:
         self.recorder.update_scene_hint(res)
         return res
 
+    def game_state(self) -> dict[str, Any]:
+        res = self._json("GET", "/game/state")
+        self.recorder.update_scene_hint(res)
+        return res
+
     def list_tools(self) -> dict[str, Any]:
         return self._json("GET", "/tools")
 
@@ -1441,6 +1446,7 @@ class GakuAutoToolsClient:
         active_scene: str = "",
         top_screen: str = "",
         ui_text: str = "",
+        live_state: str = "",
         motion_ready: bool | None = None,
         actor_ready: bool | None = None,
         physics_ready: bool | None = None,
@@ -1448,7 +1454,7 @@ class GakuAutoToolsClient:
         timeout_s: float = 15.0,
         poll_ms: int = 400,
     ) -> dict[str, Any]:
-        """Poll status / UI / physics until requested conditions hold or timeout expires."""
+        """Poll native game state, status, or UI until requested conditions hold."""
         deadline = time.monotonic() + max(0.5, min(300.0, float(timeout_s)))
         interval_s = max(0.1, min(2.0, float(poll_ms) / 1000.0))
         start = time.monotonic()
@@ -1456,6 +1462,8 @@ class GakuAutoToolsClient:
         last_err: str = ""
         last_status: dict[str, Any] | None = None
         last_snap: dict[str, Any] | None = None
+        last_game_state: dict[str, Any] | None = None
+        native_state_supported = True
 
         def _rec_wait(res: dict[str, Any]) -> dict[str, Any]:
             if not self.recorder.in_internal_probe:
@@ -1466,6 +1474,8 @@ class GakuAutoToolsClient:
                     w_args["top_screen"] = top_screen
                 if ui_text:
                     w_args["ui_text"] = ui_text
+                if live_state:
+                    w_args["live_state"] = live_state
                 if motion_ready is not None:
                     w_args["motion_ready"] = bool(motion_ready)
                 if actor_ready is not None:
@@ -1480,8 +1490,8 @@ class GakuAutoToolsClient:
                     w_args,
                     ok=bool(res.get("ok")),
                     elapsed_ms=int(res.get("elapsedMs", 0)),
-                    active_scene=str(last_snap.get("activeScene") or "") if last_snap else None,
-                    top_screen=str(last_snap.get("topScreen") or "") if last_snap else None,
+                    active_scene=str((last_snap or last_game_state or {}).get("activeScene") or ""),
+                    top_screen=str((last_snap or last_game_state or {}).get("topScreen") or ""),
                     matched=res.get("matchedText"),
                     error=str(res.get("error") or ""),
                 )
@@ -1545,8 +1555,24 @@ class GakuAutoToolsClient:
                         if not phys.get("available"):
                             ok = False
 
+                    game_state = None
+                    if ok and (live_state or (native_state_supported and not ui_text and (active_scene or top_screen))):
+                        try:
+                            game_state = self.game_state()
+                            last_game_state = game_state
+                        except GakuProtocolError as e:
+                            if e.status != 404:
+                                raise
+                            if live_state:
+                                return _rec_wait({"ok": False, "error": "The plugin does not expose /game/state"})
+                            native_state_supported = False
+                        if live_state:
+                            ok = (game_state or {}).get("live", {}).get("state") == live_state
+
                     if ok and (active_scene or top_screen or ui_text):
-                        snap = self.ui_snapshot(filter_text=ui_text or "", include_buttons=False)
+                        snap = game_state
+                        if ui_text or not snap or not snap.get("ok"):
+                            snap = self.ui_snapshot(filter_text=ui_text or "", include_buttons=False)
                         last_snap = snap
                         if active_scene and active_scene.lower() not in str(snap.get("activeScene") or "").lower():
                             ok = False
@@ -1569,6 +1595,8 @@ class GakuAutoToolsClient:
                             "elapsedMs": int((time.monotonic() - start) * 1000),
                             "status": st,
                         }
+                        if game_state is not None:
+                            wait_result["gameState"] = game_state
                         if matched_text is not None:
                             wait_result["matchedText"] = matched_text
             except GakuClientError as e:
@@ -1585,6 +1613,7 @@ class GakuAutoToolsClient:
                         + (f" ({last_err})" if last_err else ""),
                         "elapsedMs": int((time.monotonic() - start) * 1000),
                         **({"lastStatus": last_status} if last_status is not None else {}),
+                        **({"lastGameState": last_game_state} if last_game_state is not None else {}),
                     }
                 )
             time.sleep(interval_s)

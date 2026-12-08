@@ -15,7 +15,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -180,6 +182,9 @@ namespace GakuAutoTools
         using FnObjectGetClass = void* (*)(void*);
         using FnClassGetName = const char* (*)(void*);
         using FnStringNew = void* (*)(const char*);
+        using FnClassGetField = void* (*)(void*, const char*);
+        using FnFieldGetValueObject = void* (*)(void*, void*);
+        using FnClassIsAssignableFrom = bool (*)(void*, void*);
 
         inline void* SafeInvoke(FnRuntimeInvoke fn, const void* method, void* obj, void** args, bool* outExc) noexcept
         {
@@ -240,6 +245,26 @@ namespace GakuAutoTools
                 return true;
             }
             __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        }
+
+        inline bool SafeUnboxDouble(FnObjectUnbox fn, void* obj, double& outVal) noexcept
+        {
+            if (!fn || !obj) return false;
+            __try
+            {
+                void* raw = fn(obj);
+                if (!raw) return false;
+                outVal = *static_cast<const double*>(raw);
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        }
+
+        inline void* SafeReadField(FnFieldGetValueObject fn, void* field, void* obj) noexcept
+        {
+            if (!fn || !field || !obj) return nullptr;
+            __try { return fn(field, obj); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
         }
 
         inline bool SafeUnboxVec3(FnObjectUnbox fn, void* obj, Vec3& outVal) noexcept
@@ -362,6 +387,9 @@ namespace GakuAutoTools
             ok &= res("il2cpp_object_get_class", api_.objectGetClass);
             ok &= res("il2cpp_class_get_name", api_.classGetName);
             ok &= res("il2cpp_string_new", api_.stringNew);
+            res("il2cpp_class_get_field_from_name", api_.classGetField);
+            res("il2cpp_field_get_value_object", api_.fieldGetValueObject);
+            res("il2cpp_class_is_assignable_from", api_.classIsAssignableFrom);
 
             if (!ok)
             {
@@ -378,6 +406,8 @@ namespace GakuAutoTools
         {
             return initialized_.load(std::memory_order_acquire);
         }
+
+        std::string CaptureGameState();
 
         UiSnapshot CaptureSnapshot(int clientW, int clientH, const std::string& filterUtf8)
         {
@@ -528,7 +558,57 @@ namespace GakuAutoTools
             Il2CppSeh::FnObjectGetClass objectGetClass{nullptr};
             Il2CppSeh::FnClassGetName classGetName{nullptr};
             Il2CppSeh::FnStringNew stringNew{nullptr};
+            Il2CppSeh::FnClassGetField classGetField{nullptr};
+            Il2CppSeh::FnFieldGetValueObject fieldGetValueObject{nullptr};
+            Il2CppSeh::FnClassIsAssignableFrom classIsAssignableFrom{nullptr};
         };
+
+        struct GameStateSymbols
+        {
+            void* livePlayerType{};
+            void* timelineClass{};
+            void* timelineType{};
+            void* directorClass{};
+            void* binderClass{};
+            void* actorClass{};
+            void* actorDescriptorClass{};
+            void* executionClass{};
+            void* live3dClass{};
+            void* controllerField{};
+            void* binderField{};
+            const void* threeDLive{};
+            const void* executionData{};
+            const void* started{};
+            const void* ended{};
+            const void* paused{};
+            const void* playing{};
+            const void* panorama{};
+            const void* master{};
+            const void* time{};
+            const void* duration{};
+            const void* directorState{};
+            const void* liveActors{};
+            const void* registeredActors{};
+            const void* actorIndex{};
+            const void* actorDestroyed{};
+            const void* actorInstanceId{};
+            const void* actorCharacterId{};
+        };
+
+        struct ActiveObject
+        {
+            void* object{};
+            bool observed{};
+            bool ambiguous{};
+        };
+
+        void ResolveGameStateSymbols();
+        ActiveObject FindActiveBehaviour(void* type) const;
+        void WriteGameActors(Json::Builder& json, void* live3d) const;
+        bool IsInstance(void* obj, void* klass) const;
+        std::optional<bool> ReadBoolValue(const void* method, void* obj) const;
+        const char* ReadLiveState(void* execution, void* director, bool ambiguous, bool livePresent) const;
+        void WriteDirectorSeconds(Json::Builder& json, const char* key, const void* method, void* director) const;
 
         void* FindClass(const char* assembly, const char* ns, const char* cls) const
         {
@@ -912,6 +992,8 @@ namespace GakuAutoTools
 
         std::atomic<bool> initialized_{false};
         bool symbolsResolved_{false};
+        bool gameStateSymbolsResolved_{false};
+        GameStateSymbols game_{};
         Il2CppApi api_{};
 
         void* kVector3_{nullptr};
@@ -952,3 +1034,5 @@ namespace GakuAutoTools
         const void* mWindowGetTopScreen_{nullptr};
     };
 }
+
+#include "Il2CppGameState.inl"

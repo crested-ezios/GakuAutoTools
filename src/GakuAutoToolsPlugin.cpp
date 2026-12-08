@@ -657,6 +657,19 @@ namespace
             return HttpResponse::Json(200, BuildStatusJson(state));
         }
 
+        if (req.method == "GET" && req.path == "/game/state")
+        {
+            auto result = std::make_shared<std::string>();
+            std::string error;
+            if (!RunOnMainThread(state.mainThread, state.shuttingDown, 4000, [&state, result]() {
+                    *result = state.uiProbe.CaptureGameState();
+                }, error))
+                return HttpResponse::Json(503, MakeErr(error));
+            if (result->empty())
+                return HttpResponse::Json(503, MakeErr("Game state read did not complete"));
+            return HttpResponse::Json(200, std::move(*result));
+        }
+
         if (req.method == "GET" && req.path == "/tools")
         {
             return HttpResponse::Json(200, state.toolRegistry.BuildToolsJson());
