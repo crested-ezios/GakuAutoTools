@@ -29,6 +29,8 @@ jobs:
 
       - name: Validate bundled JSON flows (dry-run)
         shell: powershell
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           python python\flow_runner.py list --json
           python python\flow_runner.py run title_to_home --dry-run --json
