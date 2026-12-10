@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/Python-3.10%2B%20stdlib-513BDF" alt="Python 3.10+ 纯标准库">
 </p>
 
-<p align="center"><a href="README.md">English</a> | <b>简体中文</b></p>
+<p align="center"><a href="README.md">English</a> | <b>简体中文</b> | <a href="README.ja.md">日本語</a></p>
 
 GakuAutoTools 让 Antigravity、Claude、Codex、Cursor 或任何 MCP 客户端在后台读取并操作运行中的《学园偶像大师》（`gakumas.exe`）。它可以按文本或节点点击、滑动、等待场景/动作就绪、编排声明式流程并采集可复现证据包——全程不劫持你的物理鼠标、不强制置顶游戏窗口，也不和 `GakuLocalify` 抢文本 Hook。
 
@@ -50,7 +50,7 @@ GakuAutoTools 让 Antigravity、Claude、Codex、Cursor 或任何 MCP 客户端�
 | Cursor | `~/.cursor/mcp.json` |
 | Codex | `codex mcp add gaku-autotools -- python <path-to-GakuAutoTools>/python/gaku_mcp_server.py` |
 
-编译源码、`-Deploy` 部署、环境变量、内置工作区 `skills/` 以及 `hiro-gakumas-hero`（`HIRO_DEVICE=gaku`）接入说明见 [docs/setup.md](docs/setup.md)。
+编译源码、`-Deploy` 部署、环境变量、内置工作区 `skills/` 以及 `hiro-gakumas-hero`（`HIRO_DEVICE=gaku`）接入说明见 [docs/setup.zh-CN.md](docs/setup.zh-CN.md)。
 
 也可以直接把这段话发给你的 AI 智能体让它自助检查并接入：
 
@@ -82,7 +82,7 @@ gaku_launch_game       title_to_home 流程         home_to_dance_room /        
 
 智能体即可依次串联 `gaku_launch_game` → `gaku_flow_run("title_to_home")` → `gaku_flow_run("home_to_dance_room", {"run_repro": true})` → `gaku_stop_game`，全程无需手动打开 DMM 客户端、点选更新或关闭公告弹窗，也不会占用你的键鼠。
 
-> **清晰解耦边界**：GakuAutoTools 本体不内置、不分发任何第三方启动器二进制文件或账号凭证。你可通过 `GAKU_LAUNCHER_PATH` 或 `gaku_launch_game(target_path=...)` 指向自己的启动器/快捷方式，或继续使用官方 DMM 启动后再接入。配置细节见 [docs/setup.md](docs/setup.md#optional-cold-boot-launchers-mod-directory)。
+> **清晰解耦边界**：GakuAutoTools 本体不内置、不分发任何第三方启动器二进制文件或账号凭证。你可通过 `GAKU_LAUNCHER_PATH` 或 `gaku_launch_game(target_path=...)` 指向自己的启动器/快捷方式，或继续使用官方 DMM 启动后再接入。配置细节见 [docs/setup.zh-CN.md](docs/setup.zh-CN.md#可选冷启动启动器mod-directory)。
 
 ## 与其他方案对比
 
@@ -112,7 +112,7 @@ $ python python/repro_bundle.py --name btw_t69 --motion "Beyond the way" --time 
 | `doctor.py` / `repro_bundle.py` | 离线/在线安装自检，以及可分享复现证据包（`evidence.json`、`SUMMARY.md`、双帧图、3D 图、诊断读数） |
 | `gaku_tools` / `gaku_call` / `gaku_<plugin>_*` | 动态映射 `GakuMotion`、`ScreenshotManager`、`VideoExporter` 注册工具并支持 `list_changed` |
 
-完整 MCP 工具参数、HTTP 接口与 Flow DSL 语法见 [docs/tools.md](docs/tools.md) 与 [docs/flows.md](docs/flows.md)。
+完整 MCP 工具参数、HTTP 接口与 Flow DSL 语法见 [docs/tools.zh-CN.md](docs/tools.zh-CN.md) 与 [docs/flows.zh-CN.md](docs/flows.zh-CN.md)。
 
 ## 由你掌控与安全护栏
 
@@ -141,7 +141,7 @@ $ python python/repro_bundle.py --name btw_t69 --motion "Beyond the way" --time 
 - **切场景时遇到 HTTP `503`**：重资产加载期间 Unity 主线程可能短暂忙碌，`wait_for` 与 `ui_snapshot` 会安全重试，超时任务也会被原子取消。
 - **接入 `hiro-gakumas-hero`（`HIRO_DEVICE=gaku`）异常**：确认关闭 `GakuLocalify.dll`（或执行 `python python/probe_m0.py profile hiro`）以保持日文原版 UI 识别。
 
-更多细节见 [docs/setup.md](docs/setup.md)。
+更多细节见 [docs/setup.zh-CN.md](docs/setup.zh-CN.md)。
 
 ## 许可证
 

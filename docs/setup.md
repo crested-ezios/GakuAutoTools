@@ -1,6 +1,6 @@
 # Setup, Build, and Deployment
 
-[← Back to English README](../README.md) · [返回简体中文 README](../README.zh-CN.md)
+[← Back to README](../README.md) | **English** | [简体中文](setup.zh-CN.md) | [日本語](setup.ja.md)
 
 ## 1. Requirements
 

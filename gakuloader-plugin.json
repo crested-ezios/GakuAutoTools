@@ -11,6 +11,12 @@
     "zh-Hant": "適用於 GakuLoader 的唯讀 UI 探測、虛擬輸入與 HTTP/MCP 自動化橋接外掛。",
     "ja": "GakuLoader 向けの読み取り専用 UI プローブ、仮想入力、HTTP/MCP 自動化ブリッジプラグイン。"
   },
+  "localizedReadmes": {
+    "en": "README.md",
+    "zh-CN": "README.zh-CN.md",
+    "ja": "README.ja.md",
+    "default": "README.md"
+  },
   "authors": [
     "crested-ezios"
   ],
