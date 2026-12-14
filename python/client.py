@@ -431,6 +431,16 @@ def save_bgr_png(bgr: Any, output_path: str | Path) -> Path:
     return path
 
 
+def read_ini_compat(ini_path: str | Path) -> configparser.ConfigParser:
+    """Read an INI file with Win32-tolerant duplicate section/key semantics."""
+    path = Path(ini_path)
+    cp = configparser.ConfigParser(delimiters=("=",), interpolation=None, strict=False)
+    cp.optionxform = str  # preserve exact DLL filename / key case
+    if path.is_file():
+        cp.read_string(path.read_text(encoding="utf-8-sig", errors="replace"), source=str(path))
+    return cp
+
+
 def configure_gakuloader_profile(ini_path: str | Path, mode: str) -> dict[str, Any]:
     """Toggle conflicting plugins in GakuLoader/Configs/gakuloader.ini for 'hiro' vs 'debug'."""
     mode_norm = mode.strip().lower()
@@ -444,10 +454,7 @@ def configure_gakuloader_profile(ini_path: str | Path, mode: str) -> dict[str, A
         if not bak.exists():
             shutil.copy2(path, bak)
 
-    cp = configparser.ConfigParser()
-    cp.optionxform = str  # preserve exact DLL filename case
-    if path.is_file():
-        cp.read_string(path.read_text(encoding="utf-8-sig", errors="replace"), source=str(path))
+    cp = read_ini_compat(path)
     if not cp.has_section("plugins"):
         cp.add_section("plugins")
 

@@ -654,6 +654,19 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
             self.assertEqual(res_bom["plugins"]["GakuAutoTools.dll"], "true")
             self.assertIn("[appearance]", bom_ini.read_text(encoding="utf-8-sig"))
 
+            dup_ini = Path(tmp) / "gakuloader_dup_bom.ini"
+            dup_ini.write_bytes(
+                b"\xef\xbb\xbf[appearance]\r\ntheme=AppleLight\r\n"
+                b"[plugins]\r\nGakuAutoTools.dll=false\r\n"
+                b"[appearance]\r\ntheme=PaperAndInk\r\nscale=100\r\n"
+                b"[plugins]\r\nGakuAutoTools.dll=true\r\n"
+            )
+            res_dup = configure_gakuloader_profile(dup_ini, "debug")
+            self.assertEqual(res_dup["plugins"]["GakuAutoTools.dll"], "true")
+            dup_raw = dup_ini.read_bytes()
+            self.assertFalse(dup_raw.startswith(b"\xef\xbb\xbf"))
+            self.assertEqual(dup_raw.decode("utf-8").count("[appearance]"), 1)
+
     def test_native_game_state_and_live_wait(self) -> None:
         def call(name: str, arguments: dict) -> tuple[bool, dict]:
             result = handle_rpc(self.client, {
@@ -955,6 +968,16 @@ class GakuAutoToolsPythonTests(unittest.TestCase):
             doc_bom = run_doctor(self.client, game_root=game_dir, ini_path=bom_ini_file, log_path=log_file)
             self.assertTrue(doc_bom["summary"]["ok"])
             self.assertEqual(doc_bom["plugins"]["ini"]["GakuAutoTools.dll"], "true")
+
+            dup_ini_file = cfg_dir / "gakuloader_dup.ini"
+            dup_ini_file.write_bytes(
+                b"\xef\xbb\xbf[appearance]\r\ntheme=Dark\r\n"
+                b"[plugins]\r\nGakuAutoTools.dll=true\r\n"
+                b"[appearance]\r\ntheme=PaperAndInk\r\n"
+            )
+            doc_dup = run_doctor(self.client, game_root=game_dir, ini_path=dup_ini_file, log_path=log_file)
+            self.assertTrue(doc_dup["summary"]["ok"])
+            self.assertEqual(doc_dup["plugins"]["ini"]["GakuAutoTools.dll"], "true")
 
             # 3. collect_repro_bundle produces self-contained artifacts & replayCommand
             bundle = collect_repro_bundle(
